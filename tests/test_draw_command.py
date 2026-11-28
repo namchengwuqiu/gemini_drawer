@@ -496,11 +496,48 @@ async def test_random_draw_skips_multi_image_presets(wire, monkeypatch, tmp_path
         return
 
     assert await command.execute() == (True, "绘图成功", True)
-    assert command.get_image_caption() == "🎲 单图预设"
+    segments, _ = command.ctx.hybrid_calls[0]
+    assert [s["content"].strip() for s in segments if s["type"] == "text"] == ["单图预设"]
     assert len(wire["requests"]) == 1
     parts = json.loads(wire["requests"][0].content)["contents"][0]["parts"]
     assert [part["text"] for part in parts if "text" in part] == ["让图一角色和另一位人物一起合影"]
     assert len([part for part in parts if "inline_data" in part or "inlineData" in part]) == 1
+
+
+@pytest.mark.parametrize("duplicate, expected_title", [(False, "星光/夜景"), (True, "星光/夜景2")])
+async def test_random_caption_round_trips_through_plus_command(wire, monkeypatch, tmp_path, duplicate, expected_title):
+    from gemini_drawer.commands import draw_commands
+    from gemini_drawer.core.managers import DataManager
+    from gemini_drawer.plugin import CompatMessage
+
+    manager = DataManager(tmp_path / "data.json")
+    key = "大香蕉/B/夜景#abc123"
+    title = "星光/夜景"
+    prompt = "把参考图画成星空下的夜景"
+    entries = {key: {"source_title": title, "content": prompt}}
+    if duplicate:
+        entries["大香蕉/A/夜景"] = {"source_title": title, "content": "隐藏候选", "restricted": True}
+        manager.add_prompt(key, "用两张参考图中的角色合影")
+    manager.save_banana_data({"prompts": entries})
+    monkeypatch.setattr(draw_commands, "data_manager", manager)
+
+    def command_with_image(cls, text):
+        cmd = make_cmd(cls)
+        cmd.message = CompatMessage({
+            "session_id": "stream-1", "user_id": "456",
+            "raw_message": [{"type": "text", "data": text}, {"type": "image", "data": PNG_B64}],
+        })
+        return cmd
+
+    command = command_with_image(draw_commands.RandomPromptDrawCommand, "/随机绘图")
+    assert await command.execute() == (True, "绘图成功", True)
+    segments, _ = command.ctx.hybrid_calls[0]
+    captions = [s["content"].strip() for s in segments if s["type"] == "text"]
+    assert captions == [expected_title]
+    assert segments[-1] == {"type": "image", "content": OUT_B64}
+    repeat = command_with_image(draw_commands.UniversalPromptCommand, "/+" + captions[0])
+    assert await repeat.execute() == (True, "绘图成功", True)
+    assert await repeat.get_prompt() == prompt
 
 
 @pytest.mark.parametrize('cached', [False, True])

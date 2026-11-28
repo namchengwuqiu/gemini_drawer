@@ -463,13 +463,20 @@ class DataManager:
                 prompts[name] = content
         return prompts
 
+    @_serialized()
     def get_effective_prompts(
         self,
         include_banana: bool = True,
         show_restricted: bool = False,
+        *,
+        short_names: bool = False,
     ) -> Dict[str, str]:
-        """返回本地词库 + 只读大香蕉词库的运行时合并视图。"""
-        prompts, _ = self._effective_prompt_catalog(include_banana, show_restricted)
+        """合并本地和大香蕉词库；可用 /+ 的短名称替换扩展词条的完整键。"""
+        prompts, banana_names = self._effective_prompt_catalog(include_banana, show_restricted)
+        if short_names and banana_names:
+            aliases = self.get_banana_prompt_aliases(show_restricted)
+            for original, merged_name in banana_names.items():
+                prompts[aliases[original]] = prompts.pop(merged_name)
         return prompts
 
     def _effective_prompt_catalog(

@@ -196,9 +196,11 @@ class RandomPromptDrawCommand(BaseDrawCommand):
         self.selected_prompt_content = None
 
     async def execute(self) -> Tuple[bool, Optional[str], bool]:
-        prompts = data_manager.get_effective_prompts(
+        prompts = await asyncio.to_thread(
+            data_manager.get_effective_prompts,
             include_banana=self.get_config("behavior.enable_banana_prompts", True),
             show_restricted=self.get_config("behavior.show_restricted", False),
+            short_names=True,
         )
         
         if not prompts:
@@ -224,10 +226,7 @@ class RandomPromptDrawCommand(BaseDrawCommand):
         return self.selected_prompt_content
 
     def get_image_caption(self) -> Optional[str]:
-        """返回要与图片一起发送的风格名称"""
-        if self.selected_prompt_name:
-            return f"🎲 {self.selected_prompt_name}"
-        return None
+        return self.selected_prompt_name
 
 
 class VideoGenerateCommand(BaseVideoCommand):
