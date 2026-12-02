@@ -390,6 +390,7 @@ async def test_sdk_normalized_send_result_is_counted_as_sent(monkeypatch):
     class Send:
         async def image(self, image_base64, stream_id, **kwargs):
             assert kwargs["return_details"] is True
+            assert kwargs["sync_to_maisaka_history"] is True
             return {"sent": True, "message_id": None}
 
     action.ctx = type("Ctx", (), {"send": Send()})()

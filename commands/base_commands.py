@@ -89,7 +89,7 @@ class CtxSendMixin:
         stream_id = self._get_stream_id() if hasattr(self, "_get_stream_id") else ""
         if callable(getattr(getattr(ctx, "send", None), "image", None)) and stream_id:
             try:
-                return bool(await ctx.send.image(image_base64, stream_id))
+                return bool(await ctx.send.image(image_base64, stream_id, sync_to_maisaka_history=True))
             except Exception as e:
                 logger.warning(f"ctx.send.image 发送确认失败: {type(e).__name__}，不重复发送")
                 return False
@@ -517,7 +517,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             segments.append({"type": "text", "content": "\n"})  # 分隔 @ 与图片
         segments.append({"type": "image", "content": image_b64})
 
-        return await self.ctx.send.hybrid(segments, stream_id)
+        return await self.ctx.send.hybrid(segments, stream_id, sync_to_maisaka_history=True)
 
     async def _deliver_images(self, img_data: List[str], proxy: Optional[str], elapsed: float,
                               budget: Optional[TimeBudget] = None) -> None:

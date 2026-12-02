@@ -73,7 +73,8 @@ class FakeCtx:
         outer = self
 
         class Send:
-            async def hybrid(self, segments, stream_id):
+            async def hybrid(self, segments, stream_id, *, sync_to_maisaka_history=False):
+                assert sync_to_maisaka_history is True
                 outer.hybrid_calls.append((segments, stream_id))
                 return True
 

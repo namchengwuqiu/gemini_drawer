@@ -106,6 +106,7 @@ class _DrawActionMixin:
                 image_b64,
                 stream_id,
                 return_details=True,
+                sync_to_maisaka_history=True,
             )
         except Exception as exc:
             logger.error(f"图片发送失败: {exc}")
