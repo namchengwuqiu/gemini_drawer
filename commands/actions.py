@@ -1,12 +1,19 @@
 import asyncio
 import base64
+from collections import OrderedDict
 import random
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional, Any
 
 from maibot_sdk.compat.base import BaseAction, ActionActivationType
 
-from ..config import DEFAULT_SELFIE_BASE_PROMPT, DEFAULT_SELFIE_POLISH_TEMPLATE
+from ..config import (
+    DEFAULT_SELFIE_BASE_PROMPT,
+    DEFAULT_SELFIE_POLISH_TEMPLATE,
+    DEFAULT_SELFIE_VIDEO_BASE_PROMPT,
+    DEFAULT_SELFIE_VIDEO_POLISH_TEMPLATE,
+    LEGACY_SELFIE_BASE_PROMPT,
+)
 from ..core.budget import (
     DRAW_COMMAND_TIMEOUT_MS,
     HOST_RETURN_MARGIN_SECONDS,
@@ -34,6 +41,10 @@ logger = get_plugin_logger("plugin.gemini_drawer.action")
 #: 这些前缀由专门的 Command 处理，Action 不应重复触发。
 #: 与工具描述共用 commands/draw_commands.py 的同一份定义（P2-9）。
 COMMAND_PREFIXES = DRAW_COMMAND_PREFIXES
+
+#: 按 (action_name, stream_id) 记录近期抽过的兜底随机动作，避免短期内连抽重复。
+_RECENT_RANDOM_ACTIONS: "OrderedDict[Tuple[str, str], List[str]]" = OrderedDict()
+_RECENT_RANDOM_ACTIONS_MAX_KEYS = 512
 
 
 def is_command_message(message: Any) -> bool:
@@ -301,8 +312,19 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
     #: 润色模板的配置键
     polish_template_key: str = "selfie.polish_template"
     polish_template_default: str = ""
-    #: 润色结果的图片引导前缀
+    #: 未配置自定义 base_prompt 时的默认身份与画风约束
+    default_identity_prompt: str = DEFAULT_SELFIE_BASE_PROMPT
+    #: 润色结果的图片/视频引导前缀
     polish_prefix: str = "根据图中人物按以下要求生成图片"
+    #: 润色后正文段落标签（图片用“画面要求”，视频用“动态要求”）
+    polished_body_label: str = "画面要求"
+    #: 当未提供动作且随机池留空时，交由润色模型自由发散的引导句与采样温度
+    free_improvise_hint: str = (
+        "请自由构思一个具体、生活化且有新鲜感的日常自拍场景（包含自然的服装搭配、具体小动作或小道具、"
+        "轻松神态、自拍构图与合适光线），避免千篇一律的泛化动作"
+    )
+    polish_temperature: float = 0.5
+    free_improvise_temperature: float = 0.85
     #: LLM 请求类型标签
     polish_request_type: str = "gemini_drawer.selfie_polish"
     #: 功能名（日志与提示用）
@@ -326,8 +348,39 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
 
     def _identity_prompt(self) -> str:
         """Return the configured identity constraint, falling back for legacy blank configs."""
-        configured = self.get_config("selfie.base_prompt", "")
-        return str(configured or DEFAULT_SELFIE_BASE_PROMPT).strip()
+        configured = str(self.get_config("selfie.base_prompt", "") or "").strip()
+        return configured or self.default_identity_prompt
+
+    @staticmethod
+    def _render_polish_template(template: str, original_prompt: str) -> str:
+        """安全替换模板占位符，避免自定义模板中出现其他花括号导致格式化失败。"""
+        if "{original_prompt}" in template:
+            return template.replace("{original_prompt}", original_prompt)
+        return f"{template}\n\n原始要求：{original_prompt}"
+
+    @staticmethod
+    def _extract_scene_request(original_prompt: str, identity_prompt: str) -> str:
+        """从组合提示词中剥离身份约束前缀，只把纯画面/动作要求交给润色模型。"""
+        text = str(original_prompt or "").strip()
+        if not identity_prompt:
+            return text
+        prefix = f"{identity_prompt},"
+        if text.startswith(prefix):
+            stripped = text[len(prefix):].strip()
+            if stripped:
+                return stripped
+        return text
+
+    def _assemble_polished_prompt(self, polished: str, identity_prompt: str) -> str:
+        """统一拼装身份约束与润色结果，确保约束只出现一次。"""
+        cleaned = polished.strip()
+        if not identity_prompt or identity_prompt in cleaned:
+            return f"{self.polish_prefix}：{cleaned}"
+        return (
+            f"{self.polish_prefix}。\n"
+            f"身份与画风约束：{identity_prompt}\n"
+            f"{self.polished_body_label}：{cleaned}"
+        )
 
     async def _polish_prompt(self, original_prompt: str) -> str:
         """润色最多尝试三次；全部失败后使用原始提示词。"""
@@ -336,6 +389,15 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
         if not getattr(self, "ctx", None):
             logger.warning("当前上下文不支持模型调用，使用原始提示词")
             return original_prompt
+
+        identity_prompt = self._identity_prompt()
+        free_improvise = bool(getattr(self, "_free_improvise", False))
+        scene_request = (
+            self.free_improvise_hint
+            if free_improvise
+            else self._extract_scene_request(original_prompt, identity_prompt)
+        )
+        temperature = self.free_improvise_temperature if free_improvise else self.polish_temperature
 
         for attempt in range(1, 4):
             try:
@@ -348,12 +410,12 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
                         return original_prompt
 
                     template = self.get_config(self.polish_template_key, "") or self.polish_template_default
-                    logger.info(f"正在润色{self.feature_name}提示词: {original_prompt}")
+                    logger.info(f"正在润色{self.feature_name}提示词: {scene_request}")
                     generate_kwargs = {
-                        "prompt": template.format(original_prompt=original_prompt),
+                        "prompt": self._render_polish_template(template, scene_request),
                         "task_name": model_name,
                         "request_type": self.polish_request_type,
-                        "temperature": 0.5,
+                        "temperature": temperature,
                         "max_tokens": 4096,
                     }
                     try:
@@ -372,11 +434,8 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
 
                     response = result.get("response")
                     if result.get("success") and isinstance(response, str) and response.strip():
-                        final_prompt = f"{self.polish_prefix}：{response.strip()}"
-                        identity_prompt = self._identity_prompt()
-                        if identity_prompt and identity_prompt not in final_prompt:
-                            final_prompt = f"{final_prompt}\n\n身份与画风约束：{identity_prompt}"
-                        logger.debug(f"润色完成: {original_prompt} -> {final_prompt}")
+                        final_prompt = self._assemble_polished_prompt(response, identity_prompt)
+                        logger.debug(f"润色完成: {scene_request} -> {final_prompt}")
                         return final_prompt
                     logger.warning(f"润色未返回有效结果（第 {attempt}/3 次）")
             except Exception as exc:
@@ -393,13 +452,56 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
         path = Path(__file__).parent.parent / "assets" / image_filename
         return path if path.exists() else None
 
+    def _pick_random_action(self, random_pool: List[str]) -> str:
+        """从兜底随机池中无重复轮换抽取一条动作；跨轮时避开刚抽过的上一条。"""
+        candidates: List[str] = []
+        seen = set()
+        for item in random_pool or []:
+            text = str(item or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                candidates.append(text)
+        if not candidates:
+            return ""
+        if len(candidates) == 1:
+            return candidates[0]
+
+        stream_getter = getattr(self, "_target_stream_id", None)
+        stream_key = (stream_getter() if callable(stream_getter) else "") or "__global__"
+        bucket_key = (getattr(self, "action_name", self.feature_name), stream_key)
+        recent = [item for item in _RECENT_RANDOM_ACTIONS.get(bucket_key, []) if item in seen]
+        remaining = [item for item in candidates if item not in recent]
+
+        if remaining:
+            chosen = random.choice(remaining)
+            recent.append(chosen)
+        else:
+            last_picked = recent[-1] if recent else ""
+            next_round = [item for item in candidates if item != last_picked] or candidates
+            chosen = random.choice(next_round)
+            recent = [chosen]
+
+        _RECENT_RANDOM_ACTIONS[bucket_key] = recent
+        _RECENT_RANDOM_ACTIONS.move_to_end(bucket_key)
+        while len(_RECENT_RANDOM_ACTIONS) > _RECENT_RANDOM_ACTIONS_MAX_KEYS:
+            _RECENT_RANDOM_ACTIONS.popitem(last=False)
+        return chosen
+
     def _compose_prompt(self, user_action: str, random_pool: List[str], fallback: str) -> str:
-        if user_action:
-            action = user_action
+        self._free_improvise = False
+        cleaned_user_action = str(user_action or "").strip()
+        if cleaned_user_action:
+            action = cleaned_user_action
             logger.info(f"使用用户指定的动作: {action}")
         else:
-            action = random.choice(random_pool) if random_pool else fallback
-            logger.info(f"随机选择动作: {action}")
+            picked = self._pick_random_action(random_pool)
+            if picked:
+                action = picked
+                logger.info(f"随机选择动作: {action}")
+            else:
+                action = fallback
+                self._free_improvise = True
+                logger.info(f"兜底随机池为空，将由润色模型自由构思（回退动作: {action}）")
 
         base_prompt = self._identity_prompt()
         return f"{base_prompt}, {action}" if base_prompt else action
@@ -449,15 +551,22 @@ class SelfieGenerateAction(_SelfieActionBase):
     ]
     activation_type: ActionActivationType = ActionActivationType.ALWAYS
 
-    # 参数定义：让 Planner 从用户消息中提取完整场景描述
+    # 参数定义：让 Planner 从用户消息中提取或结合当下语境构思自拍场景
     action_parameters: Dict[str, Any] = {
-        "requested_action": "用户请求的完整场景描述（包括服装、动作、姿势、场景等），如'穿女仆装比心'、'戴眼镜做鬼脸'、'在海边挥手'等。需要完整提取用户的要求，不要只提取单个动作词。如果用户没有指定具体场景，返回空字符串。"
+        "requested_action": (
+            "完整自拍场景描述，只写服装、动作、姿势、表情、构图和场景"
+            "（如'穿女仆装对镜自拍比心'、'傍晚在家戴耳机对着镜头随手自拍'）。"
+            "用户有具体要求时完整保留；用户未指定具体要求时，优先结合当前时段、季节、人设与聊天话题现构思一个贴合当下的日常自拍（不要写具体年月日数字），"
+            "实在不想指定再传空字符串。人物外貌、发型发色和画风完全由人设底图决定，不要自行编造外貌、发型或额外指定画风。"
+        )
     }
 
     feature_name = "自拍"
+    default_identity_prompt = DEFAULT_SELFIE_BASE_PROMPT
     polish_template_key = "selfie.polish_template"
     polish_template_default = DEFAULT_SELFIE_POLISH_TEMPLATE
     polish_prefix = "根据图中人物按以下要求生成图片"
+    polished_body_label = "画面要求"
     polish_request_type = "gemini_drawer.selfie_polish"
 
     async def execute(self) -> Tuple[bool, str]:
@@ -471,7 +580,7 @@ class SelfieGenerateAction(_SelfieActionBase):
             full_prompt = self._compose_prompt(
                 user_action,
                 self.get_config("selfie.random_actions") or [],
-                "looking at viewer",
+                "对着镜头微笑自拍",
             )
             full_prompt = await self._polish_with_budget(full_prompt, budget)
 
@@ -515,17 +624,35 @@ class SelfieVideoAction(_SelfieActionBase):
     activation_type: ActionActivationType = ActionActivationType.ALWAYS
 
     action_parameters: Dict[str, Any] = {
-        "requested_action": "用户请求的完整视频场景描述（包括服装、动作、场景等），如'穿女仆装跳舞'、'在海边挥手'、'穿JK转圈'、'做鬼脸眨眼'等。需要完整提取用户的要求，不要只提取单个动作词。如果用户没有明确指定场景，返回空字符串。"
+        "requested_action": (
+            "适合 5 秒图生视频的简洁动作与表情描述（如'对着镜头微笑挥手'、'歪头眨眼比耶'）。"
+            "用户未指定时可结合当下气氛构思一个自然连贯的小动作，或传空字符串由插件随机兜底；"
+            "人物外貌与画风由人设底图决定，不要堆砌过多复杂切换或改写外貌画风。"
+        )
     }
 
     feature_name = "自拍视频"
+    default_identity_prompt = DEFAULT_SELFIE_VIDEO_BASE_PROMPT
     polish_template_key = "selfie.video_polish_template"
-    polish_template_default = (
-        "请将以下视频动作描述润色为更适合AI视频生成的提示词，让动作描述更加流畅、生动、有画面感。"
-        "只输出润色后的一份提示词，不要输出其他内容。原始描述：'{original_prompt}'"
-    )
+    polish_template_default = DEFAULT_SELFIE_VIDEO_POLISH_TEMPLATE
     polish_prefix = "根据图中人物按以下要求生成视频"
+    polished_body_label = "动态要求"
+    free_improvise_hint = (
+        "请自由构思一个适合 5 秒图生视频的自然日常小动作与微表情（聚焦 1～2 个连贯柔和动作，有鲜活感，避免千篇一律）"
+    )
     polish_request_type = "gemini_drawer.selfie_video_polish"
+
+    #: 未定制的默认图片约束：视频场景改用视频专用约束，避免“改变服装和场景”诱导首帧闪烁跳切。
+    _DEFAULT_IMAGE_BASE_PROMPTS = frozenset({
+        LEGACY_SELFIE_BASE_PROMPT,
+        DEFAULT_SELFIE_BASE_PROMPT,
+    })
+
+    def _identity_prompt(self) -> str:
+        configured = str(self.get_config("selfie.base_prompt", "") or "").strip()
+        if not configured or configured in self._DEFAULT_IMAGE_BASE_PROMPTS:
+            return self.default_identity_prompt
+        return configured
 
     DEFAULT_VIDEO_ACTIONS = [
         "缓缓转头，露出微笑",
@@ -553,7 +680,7 @@ class SelfieVideoAction(_SelfieActionBase):
             full_prompt = self._compose_prompt(
                 user_action,
                 self.get_config("selfie.video_actions", self.DEFAULT_VIDEO_ACTIONS),
-                "looking at camera",
+                "面向镜头自然微笑并轻微点头",
             )
             full_prompt = await self._polish_with_budget(full_prompt, budget)
             logger.info(f"Generating selfie video with prompt: {full_prompt}")
