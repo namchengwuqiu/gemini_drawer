@@ -16,6 +16,10 @@ API base，不会出现 ``/v1/images/generations/v1/images/generations`` 这类�
 from __future__ import annotations
 
 import io
+import math
+import re
+
+from PIL import Image, UnidentifiedImageError
 
 from .base import DrawRequest, Endpoint, HttpCall, Provider
 from .openai_compat import build_chat_completions_call
@@ -24,6 +28,74 @@ DEFAULT_MODEL = "gpt-image-2"
 
 # Images API 需要像素宽高。4K 采用 UHD，避免超过 GPT Image 的 3840 像素长边上限。
 _IMAGE_DIMENSIONS = {"1K": "1024x1024", "2K": "2048x2048", "4K": "3840x2160"}
+_IMAGE_LONG_EDGES = {"1K": 1024, "2K": 2048, "4K": 3840}
+_MIN_PIXELS = 655360
+_MAX_PIXELS = 3840 * 2160
+_RATIO_PATTERN = re.compile(r"(?<![\d.])([1-9]\d?)\s*[:：]\s*([1-9]\d?)(?![\d:：])")
+_RATIO_LABEL = re.compile(r"(?:比例|宽高比|长宽比|画幅|aspect[ _-]*ratio|--ar)\s*[:：=]?\s*$", re.I)
+_COMMON_RATIOS = {(1, 1), (2, 3), (3, 2), (3, 4), (4, 3), (4, 5), (5, 4),
+                  (9, 16), (16, 9), (9, 21), (21, 9)}
+
+
+def _requested_ratio(request: DrawRequest) -> float | None:
+    # 明确写在提示词里的画幅优先于参考图；最后一次指定优先。
+    ratios = []
+    for match in _RATIO_PATTERN.finditer(request.prompt):
+        width, height = map(int, match.groups())
+        if not width or not height or not 1 / 3 <= width / height <= 3:
+            continue
+        if (width, height) in _COMMON_RATIOS or _RATIO_LABEL.search(request.prompt[:match.start()]):
+            ratios.append(width / height)
+    if ratios:
+        return ratios[-1]
+    if request.first_image:
+        try:
+            # 只读头部，不缩放、不重新编码参考图；考虑手机照片的 EXIF 旋转。
+            with Image.open(io.BytesIO(request.first_image)) as image:
+                width, height = image.size
+                if image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                ratio = width / height
+                if 1 / 3 <= ratio <= 3:
+                    return ratio
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            pass
+    return None
+
+
+def _image_dimensions(endpoint: Endpoint, request: DrawRequest) -> str:
+    ratio = _requested_ratio(request)
+    if ratio is None:
+        return _IMAGE_DIMENSIONS[endpoint.image_size] if endpoint.image_size else "auto"
+    if re.search(r"gpt-image-1(?:[.-]|$)", endpoint.model_name, re.I):
+        # 老模型只支持这三个标准画幅。
+        return "1536x1024" if ratio > 1 else "1024x1536" if ratio < 1 else "1024x1024"
+
+    # K 档位只决定长边，不再把竖图/横图一律覆盖成正方形。
+    long_edge = _IMAGE_LONG_EDGES[endpoint.image_size or "1K"]
+    width, height = (long_edge, long_edge / ratio) if ratio >= 1 else (long_edge * ratio, long_edge)
+    area = width * height
+    scale = math.sqrt(min(_MAX_PIXELS, max(_MIN_PIXELS, area)) / area)
+    width, height = (max(16, round(side * scale / 16) * 16) for side in (width, height))
+    if width > 3 * height:
+        height = math.ceil(width / 3 / 16) * 16
+    elif height > 3 * width:
+        width = math.ceil(height / 3 / 16) * 16
+    while width * height < _MIN_PIXELS:
+        if width >= height and width + 16 <= 3 * height:
+            width += 16
+        elif height >= width and height + 16 <= 3 * width:
+            height += 16
+        elif width >= height:
+            height += 16
+        else:
+            width += 16
+    while width * height > _MAX_PIXELS:
+        if width >= height:
+            width -= 16
+        else:
+            height -= 16
+    return f"{width}x{height}"
 
 #: URL 里带这个片段就用 chat 形态
 _CHAT_COMPLETIONS_MARKER = "/chat/completions"
@@ -103,7 +175,7 @@ class GptImageProvider(Provider):
         fields = {
             "model": endpoint.model_name or DEFAULT_MODEL,
             "prompt": request.prompt,
-            "size": _IMAGE_DIMENSIONS[endpoint.image_size] if endpoint.image_size else "auto",
+            "size": _image_dimensions(endpoint, request),
         }
 
         if not request.has_image:
