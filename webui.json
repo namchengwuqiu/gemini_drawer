@@ -63,6 +63,21 @@
             }
           }
         },
+        "channel_test_status": {
+          "api": "drawer_channel_test_status",
+          "version": "1",
+          "parameters": {
+            "record_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 120
+            },
+            "job_id": {
+              "type": "string",
+              "max_length": 32
+            }
+          }
+        },
         "banana_status": {
           "api": "drawer_banana_update_status",
           "version": "1",
@@ -137,6 +152,34 @@
               "type": "string",
               "required": true,
               "max_length": 64
+            }
+          }
+        },
+        "test_channel": {
+          "api": "drawer_test_channel",
+          "version": "1",
+          "parameters": {
+            "record_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 120
+            },
+            "version": {
+              "type": "string",
+              "required": true,
+              "max_length": 64
+            },
+            "request_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 32
+            },
+            "prompt": {
+              "type": "string",
+              "max_length": 2000
+            },
+            "use_reference": {
+              "type": "boolean"
             }
           }
         },

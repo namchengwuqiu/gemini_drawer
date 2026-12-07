@@ -217,6 +217,15 @@
     border: 1px solid var(--maibot-border);
     border-radius: var(--maibot-radius);
   }
+  #channel-test {
+    width: min(680px, calc(100vw - 24px));
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
+  }
+  #channel-test .field, #channel-test .toggle, #test-result, #test-error {
+    margin: 16px 0;
+  }
+  #test-result { overflow-wrap: anywhere; }
   .pager {
     margin-top: 16px;
     font-variant-numeric: tabular-nums;
@@ -632,6 +641,25 @@
       </fieldset>
     </form>
   </dialog>
+  <dialog id="channel-test" aria-labelledby="test-title">
+    <div class="editor-heading">
+      <h2 id="test-title">测试渠道</h2>
+      <button class="maibot-button" type="button" id="test-close">关闭</button>
+    </div>
+    <p id="test-config" class="muted"></p>
+    <p class="muted">使用已保存的配置和首个可用 Key 发起一次真实生成，会消耗渠道额度。结果只在管理页展示。</p>
+    <label class="field" for="test-prompt">测试提示词
+      <textarea class="maibot-input" id="test-prompt" maxlength="2000" rows="3"></textarea>
+    </label>
+    <label class="toggle"><input type="checkbox" id="test-reference">附带内置测试参考图（橙色圆形与蓝色方块）</label>
+    <p id="test-result" role="status" aria-live="polite">尚未开始测试。</p>
+    <div id="test-previews" class="history-previews"></div>
+    <p id="test-error" class="editor-error" role="alert" hidden></p>
+    <div class="form-actions">
+      <button class="maibot-button" type="button" id="test-refresh">刷新状态</button>
+      <button class="maibot-button maibot-button-primary" type="button" id="test-start">开始测试</button>
+    </div>
+  </dialog>
   <div class="table-wrap" aria-busy="true" id="table-wrap">
     <table aria-label="记录列表">
       <thead>
@@ -701,6 +729,9 @@
       bananaTimer;
 
     const keyPanels = new Map();
+    const testStates = new Map();
+    const testRows = new Map();
+    let testRecord = null, testStarting = false, testLoading = false, testRequestId = "", testTimer, testPolling = false, pageGone = false;
     const inputs = {};
     function text(tag, value, className = "") {
       const node = document.createElement(tag);
@@ -723,6 +754,7 @@
         document
           .querySelectorAll('[data-page-disabled="true"]')
           .forEach((button) => (button.disabled = true));
+        updateTestControls();
       }
     }
     function showError(error, editor = false) {
@@ -853,6 +885,7 @@
       );
       $("rows").replaceChildren();
       keyPanels.clear();
+      testRows.clear();
       if (!rows.length) {
         $("rows").append(
           emptyRow(
@@ -935,6 +968,14 @@
             ),
           );
         cells[3].append(actions);
+        if (kind === "channels") {
+          const testButton = button("测试生成", () => openChannelTest(record));
+          const testStatus = text("div", "", "subline");
+          actions.prepend(testButton);
+          cells[2].append(testStatus);
+          testRows.set(record.id, { button: testButton, status: testStatus, version: record.version });
+          rememberTest(record.test || { record_id: record.id, status: "idle" });
+        }
         row.append(...cells);
         $("rows").append(row);
         if (kind === "channels") {
@@ -1156,11 +1197,12 @@
       return { running: "进行中", success: "已生成", failed: "生成失败", cancelled: "已取消", interrupted: "已中断" }[value] || value;
     }
     function sourceLabel(value) {
-      return { gemini_generate_image: "自然语言绘图", gemini_selfie: "人设自拍", gemini_autonomous_draw: "主动绘图",
+      return { channel_test: "渠道测试", gemini_generate_image: "自然语言绘图", gemini_selfie: "人设自拍", gemini_autonomous_draw: "主动绘图",
         gemini_custom_draw: "指令绘图", gemini_text_draw: "文生图", gemini_universal_prompt: "词库绘图",
         gemini_multi_image_draw: "多图绘图", gemini_random_draw: "随机绘图" }[value] || value;
     }
     function deliveryLabel(record) {
+      if (record.source === "channel_test") return "仅测试，不发送";
       return { pending: "等待发送", sent: `已发送 ${record.sent_count} 张`, partial: `部分发送（${record.sent_count} 张）`,
         unknown: "发送未全部确认", not_tracked: record.image_count ? "未跟踪发送" : "未发送" }[record.delivery_status] || "—";
     }
@@ -1198,9 +1240,133 @@
         image.alt = `第 ${index + 1} 张生成图片的缩略图`;
         grid.append(image);
       });
-      previews.append(grid, text("p", grid.childElementCount ? "最多展示 4 张缩略图，原图请在聊天中查看。" : "暂无可用缩略图。", "muted"));
+      previews.append(grid, text("p", grid.childElementCount
+        ? (data.source === "channel_test" ? "渠道测试仅保留缩略图，不向聊天发送原图。" : "最多展示 4 张缩略图，原图请在聊天中查看。")
+        : "暂无可用缩略图。", "muted"));
       $("fields").append(previews);
     }
+    function testLabel(state) {
+      return { running: "测试中", success: "测试通过", failed: "测试失败", interrupted: "测试中断", idle: "尚未测试" }[state.status] || "尚未测试";
+    }
+    function updateTestControls() {
+      const running = testStates.get(testRecord?.id)?.status === "running";
+      $("test-start").disabled = busy || testStarting || testLoading || running || !testRecord;
+      $("test-prompt").disabled = testStarting || testLoading || running;
+      $("test-reference").disabled = testStarting || testLoading || running;
+      $("test-refresh").disabled = busy || testStarting || testLoading;
+      $("test-start").textContent = testLoading ? "读取状态中…" : testStarting ? "正在提交…" : running ? "测试中…"
+        : testStates.get(testRecord?.id)?.job_id ? "再次测试" : "开始测试";
+    }
+    function rememberTest(state) {
+      const previous = testStates.get(state.record_id);
+      const value = previous?.job_id === state.job_id ? { ...previous, ...state } : state;
+      testStates.set(state.record_id, value);
+      const row = testRows.get(state.record_id);
+      if (row) {
+        row.button.textContent = value.status === "running" ? "查看测试进度" : "测试生成";
+        row.status.textContent = value.status === "idle" ? "" : `${testLabel(value)} · ${value.elapsed_seconds} 秒`
+          + (value.version && value.version !== row.version ? " · 配置已变更" : "");
+      }
+      if (testRecord?.id === state.record_id && $("channel-test").open) {
+        $("test-result").textContent = value.status === "idle" ? "尚未开始测试。"
+          : `${testLabel(value)} · ${value.elapsed_seconds} 秒\n${value.message}\n模型：${value.model || "渠道默认模型"} · ${formatTime(value.started_at)}`;
+        if (value.version && value.version !== testRecord.version)
+          $("test-result").textContent += "\n渠道配置已变更，此结果对应修改前的配置，请重新测试。";
+        $("test-result").style.whiteSpace = "pre-line";
+        $("test-previews").replaceChildren();
+        (value.previews || []).forEach((src) => {
+          if (!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(src)) return;
+          const img = document.createElement("img");
+          img.src = src; img.alt = "渠道测试生成图片";
+          $("test-previews").append(img);
+        });
+        if (value.status !== "running" && value.job_id) testRequestId = "";
+        updateTestControls();
+      }
+      scheduleTests();
+    }
+    function scheduleTests() {
+      clearTimeout(testTimer);
+      if (!pageGone && ((testRecord?.id && testStates.get(testRecord.id)?.status === "running")
+          || (kind === "channels" && [...testRows.keys()].some((id) => testStates.get(id)?.status === "running"))))
+        testTimer = setTimeout(pollTests, 2000);
+    }
+    async function pollTests() {
+      if (testPolling || busy) { scheduleTests(); return; }
+      testPolling = true;
+      try {
+        const ids = new Set(kind === "channels" ? [...testRows.keys()].filter((id) => testStates.get(id)?.status === "running") : []);
+        if (testRecord && testStates.get(testRecord.id)?.status === "running") ids.add(testRecord.id);
+        await Promise.all([...ids].map(async (id) => {
+          const jobId = testStates.get(id)?.job_id || "";
+          try {
+            const state = await call("query", "channel_test_status", { record_id: id, job_id: jobId });
+            if (testStates.get(id)?.job_id === jobId) rememberTest(state);
+          }
+          catch (error) {
+            if (testRecord?.id === id) { $("test-error").textContent = `${error.message} 可点击“刷新状态”重新查询。`; $("test-error").hidden = false; }
+          }
+        }));
+      } finally { testPolling = false; scheduleTests(); }
+    }
+    async function openChannelTest(record) {
+      if (busy || testStarting || testLoading || !(await mayDiscard())) return;
+      closeEditor();
+      testRecord = record; testRequestId = ""; testLoading = true;
+      $("test-title").textContent = `测试渠道 · ${record.name}`;
+      $("test-config").textContent = `${record.is_video ? "视频" : "图片"} · ${record.model || "渠道默认模型"}`
+        + (record.enabled ? "" : " · 此渠道已禁用，手动测试不会启用渠道");
+      $("test-prompt").value = record.is_video
+        ? "一只小橘猫坐在窗边，缓缓转头看向镜头，柔和日光，镜头稳定。"
+        : "画一只坐在窗边的小橘猫，柔和日光，简洁背景，只生成一张图片。";
+      $("test-reference").checked = false;
+      $("test-error").hidden = true;
+      $("test-previews").replaceChildren();
+      $("test-result").textContent = "正在读取测试状态…";
+      $("channel-test").showModal(); updateTestControls();
+      try {
+        const state = await call("query", "channel_test_status", { record_id: record.id });
+        if (testRecord?.id !== record.id) return;
+        if (state.job_id) { $("test-prompt").value = state.prompt; $("test-reference").checked = state.use_reference; }
+        rememberTest(state);
+      } catch (error) {
+        if (testRecord?.id === record.id) { $("test-error").textContent = error.message; $("test-error").hidden = false; }
+      } finally { testLoading = false; updateTestControls(); }
+    }
+    $("test-start").onclick = async () => {
+      if (busy || testStarting || testLoading || !testRecord || testStates.get(testRecord.id)?.status === "running") return;
+      const record = testRecord;
+      testStarting = true; $("test-error").hidden = true; updateTestControls();
+      testRequestId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, "0")).join("");
+      try {
+        rememberTest(await call("action", "test_channel", { record_id: record.id, version: record.version,
+          request_id: testRequestId, prompt: $("test-prompt").value, use_reference: $("test-reference").checked }));
+      } catch (error) {
+        if (testRecord?.id === record.id) {
+          $("test-error").textContent = `${error.message} 如果提交状态未确认，请先刷新状态。`;
+          $("test-error").hidden = false;
+        }
+      } finally { testStarting = false; updateTestControls(); }
+    };
+    $("test-refresh").onclick = async () => {
+      if (testStarting || testLoading || !testRecord) return;
+      const id = testRecord.id;
+      testLoading = true; updateTestControls();
+      try {
+        rememberTest(await call("query", "channel_test_status", { record_id: id }));
+        if (testRecord?.id === id) $("test-error").hidden = true;
+      } catch (error) {
+        if (testRecord?.id === id) { $("test-error").textContent = error.message; $("test-error").hidden = false; }
+      } finally { testLoading = false; updateTestControls(); }
+    };
+    $("test-close").onclick = () => $("channel-test").close();
+    $("channel-test").addEventListener("close", () => {
+      const id = testRecord?.id;
+      testRecord = null;
+      testRows.get(id)?.button.focus();
+      scheduleTests();
+    });
+    addEventListener("pagehide", () => { pageGone = true; clearTimeout(testTimer); });
     async function openEditor(
       record = null,
       editKind = kind,

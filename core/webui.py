@@ -15,6 +15,7 @@ from .channel_url import (
     parse_channel_url,
 )
 from .image_size import normalize_image_size
+from .endpoints import _channel_fields, _make_endpoint
 from .channel_order import MAX_REQUEST_ORDER, channel_order_key, reposition_channel, request_order
 from .managers import DataManager, KeyManager
 from .history import DrawingHistoryStore
@@ -92,6 +93,25 @@ class DrawerWebUI:
         ):
             raise ValueError("keys.json 的 keys 必须是 Key 对象数组。")
         return data, keys
+
+    def channel_test_endpoint(self, record_id: str, version: str) -> tuple[dict, bool]:
+        """固定已保存配置，只选此渠道的首个可用 Key；不改变启用状态。"""
+        with self.data.lock, self.keys.lock:
+            data, keys = self._snapshot()
+            raw = data.get("channels", {}).get(record_id)
+            if raw is None:
+                raise ValueError("渠道已删除或不存在，请刷新列表。")
+            if not version or _version("channels", raw) != version:
+                raise ValueError("渠道已被其他操作修改，请刷新列表后重新测试。")
+            fields = _channel_fields(_channel(raw))
+            if not fields.url:
+                raise ValueError("请先保存渠道 API 地址。")
+            key = fields.key or next((item["value"] for item in keys.get("keys", [])
+                                     if _key_channel(item) == record_id and item.get("status") == "active"
+                                     and item["value"]), "")
+            if not key:
+                raise ValueError("此渠道没有可用 Key，请先添加或启用一个 Key。")
+            return _make_endpoint(record_id, key, fields), fields.is_video
 
     @staticmethod
     def _collection(kind: str, data: Dict[str, Any], keys: Dict[str, Any]) -> Dict[str, Any]:

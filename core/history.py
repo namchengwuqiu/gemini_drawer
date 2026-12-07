@@ -266,6 +266,16 @@ def current_trace() -> DrawingTrace | None:
     return _active.get()
 
 
+@contextmanager
+def drawing_trace(trace: DrawingTrace):
+    """为管理页等非聊天入口绑定记录，生命周期由调用方负责。"""
+    token = _active.set(trace)
+    try:
+        yield trace
+    finally:
+        _active.reset(token)
+
+
 async def start_drawing(prompt: str) -> None:
     trace = current_trace()
     if trace is not None:

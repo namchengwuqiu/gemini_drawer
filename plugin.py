@@ -18,6 +18,7 @@ from .core.storage import initialize_storage, migrate_legacy_config
 from .core.autonomous import AutonomousQuota
 from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
+from .core.channel_test import ChannelTests
 from .core.history import history_store
 from .utils import configure_policy
 from .utils.version import get_plugin_version
@@ -305,6 +306,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         self._storage_root: Optional[Path] = None
         self._storage_ready = False
         self._webui = DrawerWebUI(data_manager, key_manager)
+        self._channel_tests = ChannelTests(self._webui)
         self._banana_update_task: Optional[asyncio.Task] = None
         self._banana_update_state: dict[str, Any] = {"job_id": "", "status": "idle", "message": ""}
         #: 插件持有的后台任务（如失败消息的延迟撤回）；卸载时统一取消（P1-5）
@@ -376,8 +378,31 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     async def drawer_list(self, kind: str, search: str = "", page: int = 1,
                           channel: str = "", unassigned: bool = False, media_type: str = "all",
                           status: str = "all") -> dict[str, Any]:
-        return await self._webui_call(self._webui.list_records, kind=kind, search=search, page=page,
-                                      channel=channel, unassigned=unassigned, media_type=media_type, status=status)
+        result = await self._webui_call(self._webui.list_records, kind=kind, search=search, page=page,
+                                       channel=channel, unassigned=unassigned, media_type=media_type, status=status)
+        if result["ok"] and kind == "channels":
+            for row in result["rows"]:
+                row["test"] = self._channel_tests.status(row["id"], previews=False)
+        return result
+
+    @API("drawer_test_channel", description="后台测试单个渠道的真实生成能力", version="1")
+    async def drawer_test_channel(self, record_id: str, version: str, request_id: str,
+                                  prompt: str = "", use_reference: bool = False) -> dict[str, Any]:
+        try:
+            proxy = self.config.proxy.proxy_url if self.config.proxy.enable else None
+            result = await self._channel_tests.start(record_id, version, request_id, prompt, use_reference, proxy)
+            return {"ok": True, **result}
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        except OSError:
+            return {"ok": False, "message": "无法读取渠道配置，请检查数据目录权限。"}
+
+    @API("drawer_channel_test_status", description="读取渠道生成测试结果", version="1")
+    async def drawer_channel_test_status(self, record_id: str, job_id: str = "") -> dict[str, Any]:
+        try:
+            return {"ok": True, **self._channel_tests.status(record_id, job_id)}
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
 
     @API("drawer_detail", description="读取单条绘图数据；Key 不返回明文", version="1")
     async def drawer_detail(self, kind: str, record_id: str) -> dict[str, Any]:
@@ -720,6 +745,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         )
 
     async def on_unload(self) -> None:
+        await self._channel_tests.close()
         if self._banana_update_task is not None and not self._banana_update_task.done():
             self._banana_update_task.cancel()
             try:
