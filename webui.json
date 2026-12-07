@@ -6,7 +6,7 @@
     {
       "id": "manage",
       "title": "Gemini 绘图管理",
-      "description": "管理绘图渠道、提示词与 API Key。",
+      "description": "管理绘图渠道、提示词与 API Key，查看每次绘图记录。",
       "placement": "sidebar",
       "icon": "database",
       "mode": "custom",
@@ -20,7 +20,7 @@
             "kind": {
               "type": "string",
               "required": true,
-              "choices": ["channels", "prompts", "keys", "banana"]
+              "choices": ["channels", "prompts", "keys", "banana", "history"]
             },
             "search": {
               "type": "string",
@@ -40,6 +40,10 @@
             },
             "unassigned": {
               "type": "boolean"
+            },
+            "status": {
+              "type": "string",
+              "choices": ["all", "running", "success", "failed", "cancelled", "interrupted"]
             }
           }
         },
@@ -50,7 +54,7 @@
             "kind": {
               "type": "string",
               "required": true,
-              "choices": ["channels", "prompts", "keys", "banana"]
+              "choices": ["channels", "prompts", "keys", "banana", "history"]
             },
             "record_id": {
               "type": "string",

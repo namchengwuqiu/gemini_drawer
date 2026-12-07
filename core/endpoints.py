@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from .image_size import normalize_image_size
+from .channel_order import channel_order_key
 from .managers import data_manager, key_manager
 from .protocols import normalize_protocol
 from ..providers.base import Endpoint
@@ -104,10 +105,7 @@ def _order_endpoints(
     """显式顺序优先；稳定排序保留同值、未设置渠道及其 Key 的原顺序。"""
     def order(endpoint):
         channel = channels.get(endpoint["type"][len("custom_"):])
-        value = channel.get("request_order") if isinstance(channel, dict) else None
-        if type(value) is int and 1 <= value <= 2147483647:
-            return (0, value)
-        return (1, 0)
+        return channel_order_key(channel)
 
     return sorted(endpoints, key=order)
 

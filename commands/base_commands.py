@@ -44,6 +44,7 @@ from ..core.endpoints import build_drawing_endpoints, build_video_endpoints
 from ..core.image_source import download_avatar, extract_source_image
 from ..core.guards import evaluate_access, message_user_id
 from ..core.pipeline import DrawingAttempts, run_drawing
+from ..core.history import note_image_delivery, start_drawing, track_drawing_entry
 from ..providers import DrawRequest
 from ..utils import convert_if_gif, download_image, get_image_mime_type, interpret_send_result
 
@@ -374,6 +375,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
 
     # ── 主流程 ──────────────────────────────────────────────
 
+    @track_drawing_entry
     @budgeted_entry(DRAW_COMMAND_TIMEOUT_MS, command=True)
     async def execute(self) -> Tuple[bool, Optional[str], bool]:
         decision = self._check_access()
@@ -394,6 +396,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
         if not prompt:
             return True, "无效的Prompt", True
 
+        await start_drawing(prompt)
         await self._notify_start()
 
         try:
@@ -552,6 +555,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
                 )
                 if result and budget:
                     budget.media_sent = True
+                await note_image_delivery(image_b64, bool(result))
                 return result
             sent = await budget.run(send_image) if budget else await send_image()
             if sent:

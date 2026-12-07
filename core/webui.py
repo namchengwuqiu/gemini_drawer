@@ -1,4 +1,4 @@
-"""插件管理页面的数据接口。只操作现有 JSON，不进入 TOML 配置流程。"""
+"""插件管理页面的数据接口：JSON 配置和只读绘图历史，不进入 TOML 配置流程。"""
 
 from copy import deepcopy
 from hashlib import sha256
@@ -15,7 +15,9 @@ from .channel_url import (
     parse_channel_url,
 )
 from .image_size import normalize_image_size
+from .channel_order import MAX_REQUEST_ORDER, channel_order_key, reposition_channel, request_order
 from .managers import DataManager, KeyManager
+from .history import DrawingHistoryStore
 from .prompt_references import minimum_reference_images
 from .protocols import IMAGE_PROTOCOLS, VIDEO_PROTOCOLS, normalize_protocol
 
@@ -74,6 +76,11 @@ class DrawerWebUI:
         self.data = data
         self.keys = keys
 
+    def _history(self) -> DrawingHistoryStore:
+        if self.data.data_dir is None:
+            raise ValueError("插件数据目录尚未初始化。")
+        return DrawingHistoryStore(self.data.data_dir / "drawing_history.sqlite3")
+
     def _snapshot(self) -> tuple[Dict[str, Any], Dict[str, Any]]:
         data = _read(self.data.data_file, {"channels": {}, "prompts": {}})
         keys = _read(self.keys.keys_file, {"keys": [], "current_index": 0})
@@ -95,7 +102,18 @@ class DrawerWebUI:
         raise ValueError("不支持的数据类型。")
 
     def list_records(self, kind: str, search: str = "", page: int = 1,
-                     channel: str = "", unassigned: bool = False, media_type: str = "all") -> Dict[str, Any]:
+                     channel: str = "", unassigned: bool = False, media_type: str = "all",
+                     status: str = "all") -> Dict[str, Any]:
+        if kind == "history":
+            result = self._history().list_records(search, page, status)
+            # 其他配置损坏时仍然可以查询绘图历史。
+            try:
+                with self.data.lock, self.keys.lock:
+                    data, keys = self._snapshot()
+                    result["counts"].update(self._counts(data, keys))
+            except (OSError, ValueError):
+                pass
+            return result
         if media_type not in ("all", "image", "video"):
             raise ValueError("渠道类型只支持全部、图片或视频。")
         if type(page) is not int or page < 1:
@@ -145,7 +163,7 @@ class DrawerWebUI:
                     info = _channel(raw)
                     if media_type != "all" and bool(info.get("is_video", False)) != (media_type == "video"):
                         continue
-                    row.update(request_order=info.get("request_order"), name=name, model=info.get("model", ""), enabled=info.get("enabled", True),
+                    row.update(request_order=request_order(info), name=name, model=info.get("model", ""), enabled=info.get("enabled", True),
                                is_video=info.get("is_video", False), protocol=info.get("protocol", "auto"))
                     if not row["is_video"] and (image_size := normalize_image_size(info.get("image_size"))):
                         row["image_size"] = image_size
@@ -164,6 +182,9 @@ class DrawerWebUI:
                             json.dumps({**row, "keys": grouped_keys.get(name, [])}, ensure_ascii=False))
                 if search.casefold() in haystack.casefold():
                     rows.append(row)
+            if kind == "channels":
+                # 搜索、分类筛选后，对完整结果排序再分页，与实际请求的优先级一致。
+                rows.sort(key=channel_order_key)
             result = self._page(rows, page, data, keys)
             if kind == "prompts":
                 for row in result["rows"]:
@@ -180,11 +201,20 @@ class DrawerWebUI:
     def _page(self, rows: list, page: int, data: Dict[str, Any], keys: Dict[str, Any]) -> Dict[str, Any]:
         total = len(rows)
         page = min(page, max(1, (total + 19) // 20))
+        counts = self._counts(data, keys)
+        try:
+            counts["history"] = self._history().count()
+        except (OSError, ValueError):
+            # 记录损坏不阻断渠道、Key 和提示词管理，切换记录页时显示具体错误。
+            pass
         return {"rows": rows[(page - 1) * 20:page * 20], "total": total, "page": page,
                     "pages": max(1, (total + 19) // 20),
-                    "counts": {"channels": len(data.get("channels", {})), "prompts": len(data.get("prompts", {})),
-                               "keys": len(keys.get("keys", [])),
-                               "banana": self.data.count_banana_entries(show_restricted=True)}}
+                    "counts": counts}
+
+    def _counts(self, data: Dict[str, Any], keys: Dict[str, Any]) -> Dict[str, int]:
+        return {"channels": len(data.get("channels", {})), "prompts": len(data.get("prompts", {})),
+                "keys": len(keys.get("keys", [])),
+                "banana": self.data.count_banana_entries(show_restricted=True)}
 
     def _banana_entries(self) -> tuple[Dict[str, Any], Dict[str, Any]]:
         banana = _read(self.data.banana_file, {"schema_version": 1, "prompts": {}})
@@ -199,6 +229,8 @@ class DrawerWebUI:
         return banana, entries
 
     def detail(self, kind: str, record_id: str) -> Dict[str, Any]:
+        if kind == "history":
+            return self._history().detail(record_id)
         with self.data.lock, self.keys.lock:
             if kind == "banana":
                 _, entries = self._banana_entries()
@@ -244,6 +276,8 @@ class DrawerWebUI:
 
     def change(self, kind: str, operation: str, record_id: str, version: str,
                payload: Dict[str, Any]) -> Dict[str, Any]:
+        if kind == "history":
+            raise ValueError("绘图记录只读，不能新增、修改或删除。")
         if kind == "banana":
             raise ValueError("大香蕉词库只读，不能新增、修改或删除词条；请使用更新词库按钮同步。")
         if operation not in {"save", "delete", "reset"}:
@@ -261,7 +295,10 @@ class DrawerWebUI:
             elif operation != "save" or exists:
                 raise ValueError("该记录已存在，请刷新列表后编辑。")
 
+            reordered = 0
             if operation == "delete":
+                if kind == "channels":
+                    reordered = reposition_channel(collection, record_id, None)
                 del collection[record_id]
             elif operation == "reset":
                 if kind != "keys":
@@ -277,7 +314,9 @@ class DrawerWebUI:
             elif kind == "channels":
                 if not exists:
                     self._name(record_id)
-                collection[record_id] = self._validate_channel(old, payload)
+                info = self._validate_channel(old, payload)
+                reordered = reposition_channel(collection, record_id, info)
+                collection[record_id] = info
             else:
                 new_key = self._validate_key(old, payload, data)
                 identity_changed = old is None or (old.get("value"), old.get("type")) != (new_key["value"], new_key["type"])
@@ -307,9 +346,17 @@ class DrawerWebUI:
                 self.keys.save_config(keys)
             else:
                 data[kind] = collection
+                previous_data = self.data.data
                 self.data.data = data
-                self.data.save_data()
-            return {"id": record_id, "message": "已删除" if operation == "delete" else "已重置" if operation == "reset" else "已保存"}
+                try:
+                    self.data.save_data()
+                except BaseException:
+                    self.data.data = previous_data
+                    raise
+            message = "已删除" if operation == "delete" else "已重置" if operation == "reset" else "已保存"
+            if reordered:
+                message += f"，已自动调整 {reordered} 个渠道的请求顺序"
+            return {"id": record_id, "message": message}
 
     @staticmethod
     def _name(name: str) -> None:
@@ -356,7 +403,7 @@ class DrawerWebUI:
             order = info["request_order"]
             if order is None or order == "":
                 info.pop("request_order")
-            elif type(order) is not int or not 1 <= order <= 2147483647:
+            elif type(order) is not int or not 1 <= order <= MAX_REQUEST_ORDER:
                 raise ValueError("请求顺序必须是 1–2147483647 的整数，留空使用默认顺序。")
         if "protocol" in info:
             protocol = normalize_protocol(info["protocol"])

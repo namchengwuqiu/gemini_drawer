@@ -31,6 +31,7 @@ from ..core.endpoints import build_drawing_endpoints
 from ..core.image_source import extract_source_image
 from ..core.guards import evaluate_access
 from ..core.pipeline import run_drawing
+from ..core.history import note_image_delivery, start_drawing, track_drawing_entry
 from ..providers import DrawRequest
 from ..utils import convert_if_gif, download_image, get_image_mime_type, interpret_send_result
 from .base_commands import REFERENCE_IMAGE_TIMEOUT_SECONDS
@@ -197,6 +198,7 @@ class _DrawActionMixin:
                 )
                 if result and budget:
                     budget.media_sent = True
+                await note_image_delivery(image_b64, bool(result))
                 return result
             sent = await budget.run(send_image) if budget else await send_image()
             if sent:
@@ -236,6 +238,7 @@ class ImageGenerateAction(_DrawActionMixin, BaseAction):
 
     associated_types = ["image"]
 
+    @track_drawing_entry
     @budgeted_entry(DRAW_COMMAND_TIMEOUT_MS)
     async def execute(self) -> Tuple[bool, str]:
         """执行绘图动作"""
@@ -248,6 +251,7 @@ class ImageGenerateAction(_DrawActionMixin, BaseAction):
         if not prompt:
             return False, "没有提供绘图提示词"
 
+        await start_drawing(prompt)
         # 预算先于等待提示建立：等待提示本身也消耗宿主 RPC 时间（F1）。
         budget = current_budget() or TimeBudget.from_rpc_timeout_ms(DRAW_COMMAND_TIMEOUT_MS)
         await self._send_wait_message()
@@ -506,6 +510,7 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
         base_prompt = self._identity_prompt()
         return f"{base_prompt}, {action}" if base_prompt else action
 
+    @track_drawing_entry
     @budgeted_entry(DRAW_COMMAND_TIMEOUT_MS)
     async def _run_generation(self, coro_factory) -> Tuple[bool, str]:
         """统一执行前置校验，并等待媒体生成和发送完成。"""
@@ -517,6 +522,8 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
             await self._send_text("虽然很想发，但是管理员没有开启自拍功能哦。")
             return True, "自拍功能未启用"
 
+        if self.action_name == "gemini_selfie":
+            await start_drawing(self.action_data.get("requested_action") or "人设自拍")
         ref_image_path = self._reference_image_path()
         if ref_image_path is None:
             await self._send_text("糟糕，我找不到我的底图了，可能被管理员删掉了。")

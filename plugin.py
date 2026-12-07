@@ -18,6 +18,7 @@ from .core.storage import initialize_storage, migrate_legacy_config
 from .core.autonomous import AutonomousQuota
 from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
+from .core.history import history_store
 from .utils import configure_policy
 from .utils.version import get_plugin_version
 from .utils.config_file import _atomic_write_text
@@ -373,9 +374,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
 
     @API("drawer_list", description="读取绘图管理页面的分页数据", version="1")
     async def drawer_list(self, kind: str, search: str = "", page: int = 1,
-                          channel: str = "", unassigned: bool = False, media_type: str = "all") -> dict[str, Any]:
+                          channel: str = "", unassigned: bool = False, media_type: str = "all",
+                          status: str = "all") -> dict[str, Any]:
         return await self._webui_call(self._webui.list_records, kind=kind, search=search, page=page,
-                                      channel=channel, unassigned=unassigned, media_type=media_type)
+                                      channel=channel, unassigned=unassigned, media_type=media_type, status=status)
 
     @API("drawer_detail", description="读取单条绘图数据；Key 不返回明文", version="1")
     async def drawer_detail(self, kind: str, record_id: str) -> dict[str, Any]:
@@ -559,6 +561,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         return normalized, changed or migrated
 
     async def on_load(self) -> None:
+        try:
+            await asyncio.to_thread(history_store().recover_interrupted)
+        except (OSError, ValueError) as exc:
+            self.ctx.logger.warning("[GeminiDrawer] 绘图记录恢复失败: %s", type(exc).__name__)
         await self._load_video_guards(data_manager.data_dir / "video_retry_guard.json")
         self._autonomous_quota = AutonomousQuota(data_manager.data_dir / "autonomous_quota.json")
         if self._autonomous_quota.error:

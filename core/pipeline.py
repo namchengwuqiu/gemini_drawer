@@ -32,6 +32,7 @@ from .errors import (
     submission_state_for,
 )
 from .managers import key_manager
+from .history import current_trace, track_generation
 from ..providers import DrawRequest, Endpoint, describe_protocol, resolve_provider
 from .protocols import normalize_protocol
 from ..utils import MediaTooLargeError, logger, redact_url, safe_json_dumps
@@ -90,6 +91,7 @@ def _validate_result_size(img_data: List[str]) -> None:
             )
 
 
+@track_generation
 async def run_drawing(
     request: DrawRequest,
     endpoints: Iterable[Union[Endpoint, Dict[str, Any]]],
@@ -149,8 +151,10 @@ async def run_drawing(
             attempts.count += 1
         state = GenerationState()
         result_received = False
+        attempt_status = "failed"
         log_token = set_request_secrets(endpoint.key)
         try:
+            await current_trace().begin_attempt(endpoint, protocol)
             call = provider.build(endpoint, request)
             # 慢速网页桥接可单独配置等待上限，不影响其他渠道默认值。
             if endpoint.timeout is not None:
@@ -203,8 +207,13 @@ async def run_drawing(
             # 结果已经生成：记账失败不能回到生成循环，也不能换端点重试（F7）。
             await _record(endpoint, True)
             logger.info(f"使用 {endpoint.type} 端点成功生成 {len(img_data)} 张图片")
+            attempt_status = "success"
             return img_data, ""
 
+        except asyncio.CancelledError:
+            attempt_status = "cancelled"
+            last_error = "等待已取消，上游生成状态可能不确定。"
+            raise
         except BudgetExpiredError as e:
             logger.warning(f"端点 {endpoint.type} 因时间预算耗尽中止: {e}")
             last_error = str(e)
@@ -289,7 +298,10 @@ async def run_drawing(
             await asyncio.sleep(RETRY_DELAY)
 
         finally:
-            reset_request_secrets(log_token)
+            try:
+                await current_trace().end_attempt(attempt_status, "" if attempt_status == "success" else last_error)
+            finally:
+                reset_request_secrets(log_token)
 
     if not last_error:
         last_error = "没有可用的绘图端点（所有渠道均无法识别）"
