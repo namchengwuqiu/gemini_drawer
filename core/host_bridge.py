@@ -42,6 +42,21 @@ def get_plugin_logger(name: str = "plugin.gemini_drawer") -> Any:
 logger = get_plugin_logger()
 
 
+def get_decision_route(model_name: str) -> tuple[str, dict[str, Any]]:
+    """从宿主模型库读取 Decisions 模型及其 Gemini 原生供应商。"""
+    from src.config.shared_models import read_catalog
+
+    catalog = read_catalog()
+    model = next((entry for entry in catalog["models"] if entry["name"] == model_name), None)
+    if model is None:
+        raise ValueError("麦麦模型库中未找到配置的自拍识图模型。")
+    name = model["api_provider"]
+    provider = next((entry for entry in catalog["api_providers"] if entry["name"] == name), None)
+    if provider is None or provider.get("client_type") != "gemini":
+        raise ValueError("自拍识图需要模型库中支持 Decisions API 的 Gemini 供应商。")
+    return model["model_identifier"], provider
+
+
 # ── 数据库兜底 ───────────────────────────────────────────────
 
 try:

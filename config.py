@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 #: 插件展示名（帮助文案、转发节点昵称等统一使用这一处，避免各处硬编码漂移）
 PLUGIN_DISPLAY_NAME = "Gemini Drawer"
 
+DEFAULT_SELFIE_DECISION_MODEL = "gemini-decision-1"
+
 
 #: 历史默认图片约束（v1.10.3–v1.16.5）；视频工具检测到未定制的旧默认值时会自动切换视频专用约束
 LEGACY_SELFIE_BASE_PROMPT = (
@@ -65,8 +67,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     name: str = Field(default="gemini_drawer", description="插件名称",
                       json_schema_extra=ui("插件名称", disabled=True))
-    version: str = Field(default="1.16.9", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
-    config_version: str = Field(default="1.16.9", description="配置版本",
+    version: str = Field(default="1.16.10", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
+    config_version: str = Field(default="1.16.10", description="配置版本",
                                 json_schema_extra=ui("配置版本", disabled=True))
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra=ui("启用插件"))
 
@@ -148,6 +150,11 @@ class SelfieConfig(PluginConfigBase):
         description="人设底图",
         json_schema_extra=ui("人设底图文件", "相对于插件 assets 目录的图片文件名，例如 selfie_base.jpg。"),
     )
+    decision_model: str = Field(
+        default=DEFAULT_SELFIE_DECISION_MODEL,
+        description="模型库中的自拍识图模型名称",
+        json_schema_extra=ui("自拍识图模型", "填写麦麦模型库中显示的模型名称，例如 gemini-decision-1。插件使用该模型绑定的供应商。"),
+    )
     base_prompt: str = Field(
         default=DEFAULT_SELFIE_BASE_PROMPT,
         description="用于锁定人设底图中的角色身份和画风",
@@ -218,6 +225,11 @@ class SelfieConfig(PluginConfigBase):
             **{"x-widget": "textarea", "rows": 4},
         ),
     )
+
+    @field_validator("decision_model")
+    @classmethod
+    def normalize_decision_model(cls, value: str) -> str:
+        return value.strip() or DEFAULT_SELFIE_DECISION_MODEL
 
 
 class ApiConfig(PluginConfigBase):

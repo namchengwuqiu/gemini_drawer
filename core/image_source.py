@@ -248,6 +248,25 @@ async def resolve_current_images(
     return await finder.all_current_images()
 
 
+async def resolve_message_image_at(
+    message: Any, index: int, proxy: Optional[str], logger, ctx: Any
+) -> Optional[bytes]:
+    """按图片段序号取图，当前消息无附图时查询同一会话内的引用消息。"""
+    segments = _image_segments(getattr(message, "message_segment", None))
+    if not segments:
+        finder = _SourceImageFinder(message, proxy, logger, ctx, allow_avatar_fallback=False)
+        reply = await finder._fetch_via_capability(finder._reply_target_id())
+        if isinstance(reply, dict):
+            segments = _image_segments(_message_dict_segments(reply))
+    if not 0 <= index < min(len(segments), MAX_MESSAGE_IMAGES):
+        return None
+    return await _segment_to_image(segments[index], proxy, logger)
+
+
+def _image_segments(segments: Any) -> list[Any]:
+    return [seg for seg in normalize_segments(segments) if _seg_fields(seg)[0] in ("image", "emoji")]
+
+
 class _SourceImageFinder:
     """把取图的三层策略拆开，任一层抛异常都不影响后续层。"""
 

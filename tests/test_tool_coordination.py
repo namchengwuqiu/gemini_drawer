@@ -35,11 +35,12 @@ def function_call(name: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_planner_removes_reply_when_media_tool_is_in_same_response():
+@pytest.mark.parametrize("tool_name", ["gemini_selfie", "gemini_identify_self"])
+async def test_planner_waits_for_media_or_identification_result_before_replying(tool_name):
     plugin = GeminiDrawerPlugin()
     items = [
         {"item_type": "AssistantMessageItem", "parts": []},
-        function_call("gemini_selfie"),
+        function_call(tool_name),
         function_call("reply"),
     ]
 
@@ -55,7 +56,7 @@ async def test_planner_removes_reply_when_media_tool_is_in_same_response():
         item["tool_call"]["func_name"]
         for item in modified["output_items"]
         if item.get("item_type") == "FunctionCallItem"
-    ] == ["gemini_selfie"]
+    ] == [tool_name]
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,6 @@
 # Gemini 绘图插件
 
-> **Version:** 1.16.9
+> **Version:** 1.16.10
 
 基于 Google Gemini 及多种兼容后端的 MaiBot 图片与视频生成插件，支持指令绘图、自然语言交互、人设自拍、自主绘图、图生/文生视频以及 WebUI 可视化管理。
 
@@ -30,7 +30,7 @@
 - **丰富绘图指令**：支持文生图（`/绘图`）、自定义 Prompt（`/bnn`）、风格预设（`/+`）、多图融合（`/多图`、`/多图+`）、单图随机抽取（`/随机` / `/随机绘图`）以及图生/文生视频（`/图生视频`、`/文生视频`）。
 - **参考图智能识别**：自动从本地预设和大香蕉词库正文识别所需参考图张数，用于管理页标注、`/随机` 单图筛选与 `/多图+名称` 校验。
 - **多样化取图方式**：自动按「回复引用图片 > 当前消息附图 > 被 @ 用户头像 > 发送者自身头像」获取参考图，防抖合并后亦可回溯 QQ 适配器取回原图。
-- **自然语言与自主绘图**：提供 `gemini_generate_image`、`gemini_selfie`、`gemini_selfie_video`、`gemini_autonomous_draw` 四个原生 Tool，具备媒体防连发冷却、同轮防抢答与可定制等待提示。
+- **自然语言与自主绘图**：支持自然语言绘图、人设自拍、自拍视频、自主绘图和人设形象识别，具备媒体防连发冷却、同轮防抢答与可定制等待提示。
 - **安全与权限控制**：支持管理员专用模式、群黑名单、HTTP 代理以及防 SSRF 的媒体下载主机校验。
 
 ---
@@ -154,15 +154,16 @@
 
 ### 原生 Tool 与自然语言交互
 
-插件向宿主注册了四个原生 Tool，支持在自然对话中触发（需核心 LLM 具备 Function Calling 或 ReAct 能力）：
+插件支持在自然对话中调用以下工具（需核心 LLM 具备 Function Calling 或 ReAct 能力）：
 
 - `gemini_generate_image`：根据自然语言请求画图（如「帮我画一只戴眼镜的猫」）。
 - `gemini_selfie`：基于人设底图生成角色自拍（如「发张自拍」「看看你的照片」）。
 - `gemini_selfie_video`：基于人设底图生成动态自拍视频（如「拍段挥手视频给我看」）。
+- `gemini_identify_self`：附图或引用图片问「这是你吗？」时，把待判图片与人设底图一起发给配置的 Decisions 模型比对。默认使用模型库中的 `gemini-decision-1`。证据不足时会表达不确定。
 - `gemini_autonomous_draw`：麦麦自主决定绘图或拍照分享生活画面（需开启 `[autonomous].enabled`）。
 
 **防抢答与同步等待机制**：
-- Tool 触发时会先发送一条等待提示（文案在 `[wait_notice]` 配置，不经过 Replyer），随后同步等待媒体真正生成并发送完成后才返回成功。
+- 媒体生成工具会先发送一条等待提示（文案在 `[wait_notice]` 配置，不经过 Replyer），随后同步等待媒体真正生成并发送完成后才返回成功。
 - 同一轮里即使 Planner 同时规划了 `reply`，插件也会拦截该文字回复，避免出现「图片还没发出就说已经发给你了」；生成期间若其他插件触发 Replyer，也会被约束为进行时表述。
 - **取舍说明**：为确保不提前宣称发送完成，媒体 Tool 采用同步执行，生成期间该会话的对话循环会暂时阻塞（图片按各端点独立等待上限累加，视频仍受整体 600 秒上限约束）。
 - **媒体防连发冷却**：每次媒体真正发送成功后，该会话会进入 `[behavior].media_cooldown_seconds`（默认 90 秒）冷却期，防止下一轮 Planner 重复出图；生成失败不进入冷却，可立即重试。
@@ -175,6 +176,14 @@
 4. **自然对话触发**：对 Bot 说「发张自拍」「看看你穿汉服的样子」即可。未指定具体场景时，会优先由 Planner 结合当前时段、季节、人设状态与聊天话题构思贴合当下的自拍画面；若传空，则从兜底随机池按会话短期防重复轮换抽取（清空随机池且开启润色时由润色模型高温度自由发散）。
 
 > **角色一致性建议**：生成时底图会作为图生图参考发往绘图端点。润色阶段只扩写动作、服装与场景描述（并自动弱化上游混入的冲突外貌/画风词、过滤具体年月日数字以免出现日期水印），润色完成后插件再统一拼装一次 `selfie.base_prompt` 中的身份与画风约束（视频自拍在未自定义 `base_prompt` 时自动使用面向首帧连贯性的视频专用约束）。默认约束与模板保持画风中立、不预写具体外貌特征，适配二次元、写实、3D 等任意底图；`polish_model`（默认 `"replyer"`）输出 token 上限为 4096，失败时最多重试 3 次，全部失败后回退使用原始提示词。
+
+### 识别图中的 Bot 形象
+
+开启自拍并备好人设底图后，发图或引用图片问「这是你吗？」即可触发识图。插件会将目标图片和人设底图一起发送给所选模型，等比对完成后再回复。图片信息不足时会表达不确定。
+
+1. 在麦麦模型库添加上游模型 ID 为 `gemini-decision-1` 的条目，并绑定支持 `POST /v1beta/decisions` 的 Gemini 类型供应商。Google 直连使用 Gemini API Key。 [Gemini Decisions API](https://aistudio.google.com/docs/decisions-api)
+2. 使用 New API 时，安装 `byaiden_gemini`、启用对应渠道并设置 `gemini-decision-1` 的插件任务定价。麦麦供应商的 API 地址填写中转根地址或其 `/v1beta` 地址，鉴权选请求头，名称为 `Authorization`，前缀为 `Bearer`，密钥使用 New API 令牌。 [New API Gemini 插件说明](https://github.com/ByAiden/newapi-gemini-plugin/blob/main/README.zh-CN.md)
+3. 在「自拍功能 → 自拍识图模型」填写麦麦模型库里显示的模型名称（`selfie.decision_model`）。默认值为 `gemini-decision-1`，模型条目也可以使用自行设置的名称。
 
 ### 🤖 自主绘图
 
@@ -333,6 +342,7 @@
 | :--- | :--- | :--- | :--- |
 | `enable` | `bool` | `false` | 是否启用自拍图片与自拍视频功能 |
 | `reference_image_path` | `string` | `"selfie_base.jpg"` | 人设底图文件名，读取自插件 `assets/` 目录 |
+| `decision_model` | `string` | `"gemini-decision-1"` | 麦麦模型库中显示的自拍识图模型名称。该模型绑定的供应商须支持 Gemini Decisions API |
 | `base_prompt` | `string` | （见默认模板） | 人设身份与画风锁定提示词 |
 | `random_actions` | `string[]` | 10 条预设动作 | 兜底随机自拍动作池（按会话短期防重复）；留空且开启润色时由润色模型自由构思场景 |
 | `polish_enable` | `bool` | `true` | 是否使用文本模型润色自拍提示词 |
@@ -432,6 +442,7 @@ timezone = "Asia/Shanghai"
 | `providers/` | 各家 API 协议适配：判定端点匹配、构造请求体（`build`）与解析响应 |
 | `core/pipeline.py` | 唯一编排循环：遍历端点 → 发送请求 → 提取媒体 → Key 记账 → 失败转移 |
 | `core/image_source.py` | 统一取图逻辑（回复引用 > 当前消息附图 > 被 @ 用户头像 > 本人头像） |
+| `core/persona_match.py` | 调用 Gemini Decisions API 比对人设底图与目标图片，根据置信度返回识图结果 |
 | `core/guards.py` | 插件总开关 / 群黑名单 / 管理员专用模式三重准入校验 |
 | `core/video.py` / `core/agnes_video.py` | 视频生成调度与 NapCat OneBot HTTP 发送 |
 | `core/host_bridge.py` | 唯一允许 `import src.*` 的宿主桥接层，所有宿主依赖均带降级处理 |

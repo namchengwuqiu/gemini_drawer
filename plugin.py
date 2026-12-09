@@ -20,6 +20,8 @@ from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
 from .core.channel_test import ChannelTests
 from .core.history import history_store
+from .core.image_source import resolve_message_image_at
+from .core.persona_match import VERDICT_TEXT, match_bot_persona
 from .utils import configure_policy
 from .utils.version import get_plugin_version
 from .utils.config_file import _atomic_write_text
@@ -53,6 +55,7 @@ _COMMAND_HINT = "、".join(DRAW_COMMAND_PREFIXES)
 _MEDIA_COOLDOWN_MAX_ENTRIES = 2048
 # 回执丢失后的保护独立于可关闭的普通媒体冷却，覆盖后续 Planner 自动重试。
 _VIDEO_DELIVERY_GUARD_SECONDS = 600.0
+_SELF_IMAGE_TOOL = "gemini_identify_self"
 
 
 # ── Compatibility wrapper classes ──
@@ -845,7 +848,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @HookHandler(
         "maisaka.planner.after_response",
         name="gemini_drawer_suppress_parallel_reply",
-        description="媒体工具与 reply 同轮出现时移除 reply 及重复媒体调用，避免媒体发送前提前宣称完成",
+        description="生成或识图工具与 reply 同轮出现时延后回复，并去掉重复的媒体生成调用",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
         error_policy=ErrorPolicy.SKIP,
@@ -859,7 +862,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
                 return {"action": "continue"}
 
             tool_name = self._item_tool_name
-            if not any(tool_name(item) in self._MEDIA_TOOLS for item in output_items):
+            reply_dependent_tools = self._MEDIA_TOOLS | {_SELF_IMAGE_TOOL}
+            if not any(tool_name(item) in reply_dependent_tools for item in output_items):
                 return {"action": "continue"}
 
             filtered_items: list[Any] = []
@@ -869,7 +873,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             for item in output_items:
                 name = tool_name(item)
                 if name == "reply":
-                    # 媒体工具会同步执行到发送完成，这一轮的 reply 必然早于图片落地。
+                    # 下一轮再根据媒体发送回执或识图结果回复。
                     removed_reply += 1
                     continue
                 if name in self._MEDIA_TOOLS:
@@ -886,8 +890,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
 
             kwargs["output_items"] = filtered_items
             self._get_logger().warning(
-                f"[GeminiDrawer] 已过滤与媒体工具同轮的调用：reply {removed_reply} 个、"
-                f"重复媒体调用 {removed_duplicate} 个，等待媒体发送完成"
+                f"[GeminiDrawer] 已延后 reply {removed_reply} 个，"
+                f"已过滤重复媒体生成调用 {removed_duplicate} 个"
             )
             return {"action": "continue", "modified_kwargs": kwargs}
         except Exception as exc:
@@ -1395,6 +1399,72 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             {"requested_action": requested_action},
             **kwargs,
         )
+
+    @Tool(
+        _SELF_IMAGE_TOOL,
+        description=(
+            "用户明确询问聊天图片里是不是你、有没有你的人设形象时，用人设底图对比。"
+            "适用于附图或引用图片问‘这是你吗’‘这画的是你吗’。"
+            "本轮先调用本工具，下一轮拿到结果再自然回复；结果不确定时如实表达。"
+        ),
+        parameters={
+            "message_id": {
+                "type": "string",
+                "description": "聊天上下文中附有待判断图片的 msg_id。引用图片时优先填写图片所在消息的 msg_id，也可填写带引用的提问消息 ID。",
+                "required": True,
+            },
+            "image_index": {
+                "type": "integer",
+                "description": "同一条消息有多张图片时，选择用户问的那张，第一张填 0。未指明时看第一张。",
+                "required": False,
+            },
+        },
+        timeout_ms=25000,
+    )
+    async def handle_identify_self(
+        self, message_id: str = "", image_index: int = 0, stream_id: str = "", **kwargs: Any
+    ) -> dict[str, Any]:
+        def unavailable(reason: str) -> dict[str, Any]:
+            return {"name": _SELF_IMAGE_TOOL, "success": False, "content": reason, "error": reason, "retryable": False}
+
+        stream_id = str(stream_id or kwargs.get("chat_id") or "").strip()
+        if not stream_id or not isinstance(message_id, str) or not message_id.strip():
+            return unavailable("没有找到要辨认的消息，请附上图片或引用那张图。")
+        if type(image_index) is not int or image_index < 0:
+            return unavailable("没有找到指定的图片序号。")
+        if not self.config.plugin.enabled or not self.config.selfie.enable:
+            return unavailable("当前没有开启人设自拍。")
+
+        config = self.get_plugin_config_data()
+
+        def get_config(key: str, default: Any = None) -> Any:
+            section, field = key.split(".", 1)
+            return config.get(section, {}).get(field, default)
+
+        group_id, user_id = kwargs.get("group_id"), kwargs.get("user_id")
+        access = evaluate_access(get_config, group_id=group_id, user_id=user_id)
+        if not access.allowed or (self.config.behavior.admin_only_mode and not user_id):
+            return unavailable("当前会话无法使用自拍识图。")
+
+        reference = Path(__file__).parent / "assets" / self.config.selfie.reference_image_path
+        proxy = self.config.proxy.proxy_url if self.config.proxy.enable else None
+        try:
+            async with asyncio.timeout(20):
+                raw = await self.ctx.message.get_by_id(message_id.strip(), stream_id=stream_id, include_binary_data=True)
+                if not isinstance(raw, dict):
+                    return unavailable("没有找到要辨认的消息，请重新附上那张图。")
+                message = to_compat_message(raw)
+                candidate = await resolve_message_image_at(message, image_index, proxy, self.ctx.logger, self.ctx)
+                if candidate is None:
+                    return unavailable("没有取到要辨认的那张图片，请重新附图。")
+                verdict = await match_bot_persona(reference, candidate, self.config.selfie.decision_model, proxy)
+        except FileNotFoundError:
+            return unavailable("没有找到人设底图，暂时无法比对。")
+        except Exception as exc:
+            detail = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            self.ctx.logger.warning("[GeminiDrawer] 自拍识图失败: %s", detail)
+            return unavailable("这次没能完成图片比对，暂时无法确认。")
+        return {"name": _SELF_IMAGE_TOOL, "success": True, "content": VERDICT_TEXT[verdict], "verdict": verdict}
 
     @Tool(
         "gemini_selfie_video",
