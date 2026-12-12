@@ -619,3 +619,52 @@ async def test_images_are_not_sent_after_budget_expires_during_download(wire, mo
 
     assert not ok and stop and "时间预算耗尽" in reason
     assert cmd.ctx.hybrid_calls == []          # 图片一张都没有发出
+
+
+@pytest.mark.parametrize("outcome", ["success", "missing_image", "cancelled", "disabled", "other_platform"])
+async def test_status_recall_only_targets_this_commands_receipts(wire, monkeypatch, outcome):
+    import asyncio
+
+    cmd = make_cmd(config={**CONFIG, "behavior": {
+        **CONFIG["behavior"], "reply_with_image": False, "success_notify_poke": False,
+        "auto_recall_status": outcome != "disabled",
+    }})
+    if outcome == "other_platform":
+        cmd.message.platform = "other"
+    tasks = []
+    cmd.plugin = type("Tracker", (), {"track_background_task": staticmethod(tasks.append)})()
+    cmd._send_poke_via_napcat = AsyncMock(return_value=False)
+    cmd.ctx.send.text = AsyncMock(side_effect=[
+        {"sent": True, "message_id": "101"}, {"sent": True, "message_id": "-102"},
+    ])
+    cmd.ctx.message.get_by_time_in_chat = AsyncMock()
+    monkeypatch.setattr(base_commands, "STATUS_RECALL_DELAY_SECONDS", 0)
+    if outcome == "missing_image":
+        cmd.allow_text_only = False
+        cmd.collect_images = AsyncMock(return_value=[])
+    if outcome == "cancelled":
+        cmd.collect_images = AsyncMock(side_effect=asyncio.CancelledError)
+        with pytest.raises(asyncio.CancelledError):
+            await cmd.execute()
+    else:
+        await cmd.execute()
+    await asyncio.gather(*tasks)
+    deletes = sorted(kw["message_id"] for name, kw in cmd.ctx.api_calls if name == "adapter.napcat.message.delete_msg")
+    if outcome in ("disabled", "other_platform"):
+        assert not deletes and not tasks
+    else:
+        assert cmd.ctx.send.text.await_args_list[0].kwargs == {"return_details": True}
+        assert deletes == (["-102", "101"] if outcome == "success" else ["101"])
+    cmd.ctx.message.get_by_time_in_chat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("receipt", [True, {"sent": True}, {"sent": True, "message_id": 0},
+                                     {"sent": True, "message_id": "send_api_123"},
+                                     {"sent": False, "message_id": "123"}])
+async def test_unconfirmed_start_notice_does_not_recall(wire, receipt):
+    cmd = make_cmd(config={**CONFIG, "behavior": {**CONFIG["behavior"], "auto_recall_status": True}})
+    cmd._send_poke_via_napcat = AsyncMock(return_value=False)
+    cmd.ctx.send.text = AsyncMock(return_value=receipt)
+    cmd.plugin = type("Tracker", (), {"track_background_task": staticmethod(pytest.fail)})()
+    await cmd.execute()
+    assert not cmd.ctx.api_calls

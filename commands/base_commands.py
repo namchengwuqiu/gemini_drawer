@@ -21,7 +21,6 @@ BaseVideoCommand:
 """
 import asyncio
 import base64
-import time
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, List, Optional, Tuple
@@ -52,6 +51,7 @@ logger = get_plugin_logger("plugin.gemini_drawer")
 
 #: 参考图获取阶段的超时上限（会被整体预算进一步收敛）
 REFERENCE_IMAGE_TIMEOUT_SECONDS = 120.0
+STATUS_RECALL_DELAY_SECONDS = 2.0
 FAILURE_NOTICE_RECALL_DELAY_SECONDS = 6.0
 
 
@@ -266,16 +266,19 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             if await self._send_poke_via_napcat():
                 return
 
-        await self._send_text(f"✅ 生成完成 ({elapsed:.2f}s)")
+        message_id = await self._send_status_notice(f"✅ 生成完成 ({elapsed:.2f}s)")
+        if message_id:
+            self._schedule_recall(message_id, STATUS_RECALL_DELAY_SECONDS)
 
     def get_image_caption(self) -> Optional[str]:
         """子类可重写此方法，返回要与图片一起发送的文字说明"""
         return None
 
-    async def _notify_start(self) -> None:
+    async def _notify_start(self) -> Optional[str]:
         """开始处理时通知用户：优先戳一戳，失败回落文字"""
         if not await self._send_poke_via_napcat():
-            await self._send_text("🎨 开始处理...")
+            return await self._send_status_notice("🎨 开始处理...")
+        return None
 
     async def _send_poke_via_napcat(self) -> bool:
         """通过 NapCat 适配器发送戳一戳，返回是否成功
@@ -387,7 +390,6 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             return True, decision.reason, decision.should_stop
 
         start_time = datetime.now()
-        status_msg_start_time = time.time()
         # 图片入口按本次端点快照累加完整等待额度，另留前后处理时间；
         # 到达外层保护期限后停止生成与发送（见 core/budget.py）。
         budget = current_budget() or TimeBudget.from_rpc_timeout_ms(DRAW_COMMAND_TIMEOUT_MS)
@@ -397,8 +399,17 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             return True, "无效的Prompt", True
 
         await start_drawing(prompt)
-        await self._notify_start()
+        start_id = await self._notify_start()
+        try:
+            return await self._generate_and_deliver(prompt, start_time, budget)
+        finally:
+            # 含取图失败、超时和取消。回执只属于本次调用，不扫描其他会话消息。
+            if start_id:
+                self._schedule_recall(start_id, STATUS_RECALL_DELAY_SECONDS)
 
+    async def _generate_and_deliver(
+        self, prompt: str, start_time: datetime, budget: TimeBudget,
+    ) -> Tuple[bool, Optional[str], bool]:
         try:
             images = await asyncio.wait_for(
                 self.collect_images(),
@@ -455,27 +466,40 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
                     raise
                 await self._send_failure_notice("❌ 图片发送未确认，请勿立即重复操作。")
                 return False, "图片发送未确认", True
-            await self._recall_status_messages(status_msg_start_time)
             return True, "绘图成功", True
 
         fail_msg = f"❌ 生成失败 ({elapsed:.2f}s, {attempts.count}次尝试)\n最终错误: {last_error}"
         await self._send_failure_notice(fail_msg)
-        await self._recall_status_messages(status_msg_start_time)
         return True, "所有尝试均失败", True
 
-    async def _send_failure_notice(self, text: str) -> None:
-        """只按本次发送的 QQ 回执撤回，避免按历史消息的内容猜测 ID。"""
+    async def _send_status_notice(self, text: str, *, failure: bool = False) -> Optional[str]:
+        """只接受本次已确认发送的 QQ 平台回执。失败提示使用独立的撤回策略。"""
+        stream = getattr(self.message, "chat_stream", None)
+        platform = getattr(self.message, "platform", None) or getattr(stream, "platform", "")
+        if platform != "qq" or (not failure and not self.get_config("behavior.auto_recall_status", True)):
+            await self._send_text(text)
+            return None
         result = await self._send_text_result(text, return_details=True)
-        if not interpret_send_result(result):
-            return
-
-        message_id = str(result.get("message_id") or "").strip() if isinstance(result, dict) else ""
+        if not isinstance(result, dict) or not interpret_send_result(result):
+            return None
+        message_id = str(result.get("message_id") or "").strip()
         digits = message_id.removeprefix("-")
         if not digits.isascii() or not digits.isdecimal() or not digits.lstrip("0"):
-            logger.warning("绘图失败提示未取得有效的 QQ 消息 ID，无法自动撤回")
-            return
+            logger.warning("绘图提示未取得有效的 QQ 消息 ID，跳过自动撤回")
+            return None
+        return message_id
 
-        task = asyncio.create_task(self._delayed_recall_fail_message(message_id))
+    async def _send_failure_notice(self, text: str) -> None:
+        message_id = await self._send_status_notice(text, failure=True)
+        if message_id:
+            self._schedule_recall(message_id, FAILURE_NOTICE_RECALL_DELAY_SECONDS)
+
+    def _schedule_recall(self, message_id: str, delay: float) -> None:
+        async def recall():
+            await asyncio.sleep(delay)
+            await self._safe_recall([message_id])
+
+        task = asyncio.create_task(recall())
         plugin = getattr(self, "plugin", None)
         tracker = getattr(plugin, "track_background_task", None)
         if tracker is not None:
@@ -561,7 +585,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             if sent:
                 sent_count += 1
                 if caption:
-                    logger.info(f"[发送] 发送图文混合消息，说明: {caption}")
+                    logger.info("[发送] 已发送图文混合消息")
             else:
                 logger.warning(f"第 {idx + 1} 张图片发送返回失败 (stream_id={stream_id})")
 
@@ -569,61 +593,6 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             raise RuntimeError("所有图片均未能发送（下载/转换失败或发送被平台拒绝）")
 
         await self._notify_success(elapsed)
-
-    # ── 状态消息清理 ────────────────────────────────────────
-
-    async def _iter_recent_bot_messages(self, since: float, limit: int) -> List[Any]:
-        chat_id = self._get_stream_id()
-        if not chat_id:
-            return []
-        return await self.ctx.message.get_by_time_in_chat(
-            chat_id=chat_id,
-            start_time=str(since),
-            end_time=str(time.time() + 5),
-            limit=limit,
-        )
-
-    @staticmethod
-    def _message_fields(msg: Any) -> Tuple[str, Optional[str], float]:
-        if isinstance(msg, dict):
-            return (
-                msg.get('processed_plain_text', ''),
-                msg.get('message_id', None),
-                msg.get('timestamp', 0),
-            )
-        return (
-            getattr(msg, 'processed_plain_text', ''),
-            getattr(msg, 'message_id', None),
-            getattr(msg, 'time', getattr(msg, 'timestamp', 0)),
-        )
-
-    async def _delayed_recall_fail_message(self, message_id: str) -> None:
-        await asyncio.sleep(FAILURE_NOTICE_RECALL_DELAY_SECONDS)
-        await self._safe_recall([message_id])
-
-    #: 需要在绘图结束后自动撤回的状态提示前缀
-    STATUS_PREFIXES = ("戳一戳", "✅ ", "🎨")
-
-    async def _recall_status_messages(self, status_msg_start_time: float) -> None:
-        if not self.get_config("behavior.auto_recall_status", True):
-            return
-
-        try:
-            await asyncio.sleep(2)
-            messages = await self._iter_recent_bot_messages(status_msg_start_time - 5, limit=20)
-            to_recall = []
-            for msg in messages:
-                content, msg_id, msg_time = self._message_fields(msg)
-                if float(msg_time) < status_msg_start_time - 1:
-                    continue
-                if not content.startswith(self.STATUS_PREFIXES):
-                    continue
-                if msg_id and not str(msg_id).startswith('send_api_'):
-                    to_recall.append(str(msg_id))
-            if to_recall:
-                await self._safe_recall(to_recall)
-        except Exception:
-            pass
 
 
 class BaseMultiImageDrawCommand(BaseDrawCommand):

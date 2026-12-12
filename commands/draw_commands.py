@@ -94,7 +94,7 @@ class UniversalPromptCommand(BaseDrawCommand):
 
     async def execute(self) -> Tuple[bool, Optional[str], bool]:
         msg = self.message.raw_message
-        logger.info(f"[Universal] 收到指令: {msg}")
+        logger.info("[Universal] 收到绘图指令")
         
         match = re.search(r"(?:^|[\s\]])/\+\s*(.+?)(?:$|\s*\[)", msg)
         if not match:
@@ -108,7 +108,7 @@ class UniversalPromptCommand(BaseDrawCommand):
         )
         
         if not prompts:
-            logger.info(f"[Universal] 未找到 Prompt: {cmd_name}")
+            logger.info("[Universal] 未找到提示词")
             await self.send_text(f"❌ 未找到指令: {cmd_name}\n请在绘图管理页查看可用名称；同名词条请带上末尾数字。")
             return True, f"未找到指令: {cmd_name}", False
 
@@ -119,7 +119,7 @@ class UniversalPromptCommand(BaseDrawCommand):
             return True, "提示词同名，请选择编号", True
             
         cmd_name, self.current_prompt_content = next(iter(prompts.items()))
-        logger.info(f"[Universal] 找到 Prompt: {cmd_name}，准备执行。")
+        logger.info("[Universal] 找到提示词，准备执行。")
         return await super().execute()
 
     async def get_prompt(self) -> Optional[str]:
@@ -179,7 +179,7 @@ class MultiImageDrawCommand(BaseMultiImageDrawCommand):
                 return None
 
             cmd_name, prompt_text = next(iter(multi_prompts.items()))
-            logger.info(f"[多图] 使用预设提示词: {cmd_name}")
+            logger.info("[多图] 使用预设提示词")
 
         return prompt_text
 
@@ -218,7 +218,7 @@ class RandomPromptDrawCommand(BaseDrawCommand):
 
         self.selected_prompt_name, self.selected_prompt_content = random.choice(eligible)
         
-        logger.info(f"[Random] 随机选中提示词: {self.selected_prompt_name}")
+        logger.info("[Random] 已选中提示词")
         
         return await super().execute()
 

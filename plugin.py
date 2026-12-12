@@ -388,6 +388,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
                 row["test"] = self._channel_tests.status(row["id"], previews=False)
         return result
 
+    @API("drawer_statistics", description="汇总图片生成请求和渠道尝试", version="1")
+    async def drawer_statistics(self, period: str = "24h") -> dict[str, Any]:
+        return await self._webui_call(self._webui.statistics, period=period)
+
     @API("drawer_test_channel", description="后台测试单个渠道的真实生成能力", version="1")
     async def drawer_test_channel(self, record_id: str, version: str, request_id: str,
                                   prompt: str = "", use_reference: bool = False) -> dict[str, Any]:

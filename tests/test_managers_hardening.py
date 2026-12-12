@@ -65,7 +65,7 @@ def test_record_key_usage_updates_last_used(tmp_path):
     )
     manager = KeyManager(keys_file)
 
-    manager.record_key_usage("k1", True)
+    manager.record_key_usage("k1", True, channel="google")
 
     assert json.loads(keys_file.read_text())["keys"][0]["last_used"] is not None
 
@@ -114,3 +114,20 @@ def test_banana_count_respects_restricted_filter(tmp_path):
 
     assert manager.count_banana_entries(show_restricted=False) == 1
     assert manager.count_banana_entries(show_restricted=True) == 2
+
+
+def test_usage_and_duplicates_are_channel_scoped_including_untyped_keys(tmp_path):
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"value": "sk-shared"}]}))
+    keys = KeyManager(path)
+    assert keys.add_keys(["sk-shared"], "bailili") == (0, 1)
+    assert keys.add_keys(["sk-shared", "sk-shared"], "other") == (1, 1)
+    keys.record_key_usage("sk-shared", False, force_disable=True, channel="other")
+    first, second = keys.get_all_keys()
+    assert first["last_used"] is None and first["status"] == "active"
+    assert second["error_count"] == 1 and second["status"] == "disabled"
+    keys.record_key_usage("sk-shared", True, channel="bailili")
+    first, second = keys.get_all_keys()
+    assert first["last_used"] and second["error_count"] == 1
+    keys.record_key_usage("sk-shared", False, channel="inline-only")
+    assert keys.get_all_keys() == [first, second]

@@ -125,6 +125,11 @@ def _normalize_data_config(raw: Any) -> Dict[str, Any]:
     return raw
 
 
+def key_channel(key: Dict[str, Any]) -> str:
+    """历史记录没有 type 时按原规则推断归属，读写使用同一规则。"""
+    return key.get("type") or ("bailili" if key["value"].startswith("sk-") else "google")
+
+
 class KeyManager:
     def __init__(self, keys_file_path: Path = None):
         self.lock = RLock()
@@ -181,7 +186,7 @@ class KeyManager:
 
     @_serialized(refresh=True)
     def add_keys(self, new_keys: List[str], key_type: str) -> Tuple[int, int]:
-        existing_keys = {key['value'] for key in self.config.get('keys', [])}
+        existing_keys = {k['value'] for k in self.config['keys'] if key_channel(k) == key_type}
         added_count = 0
         duplicate_count = 0
         for key_value in new_keys:
@@ -202,10 +207,10 @@ class KeyManager:
         return self.config.get('keys', [])
 
     @_serialized(refresh=True)
-    def record_key_usage(self, key_value: str, success: bool, force_disable: bool = False):
+    def record_key_usage(self, key_value: str, success: bool, force_disable: bool = False, *, channel: str):
         keys = self.config.get('keys', [])
         for key_obj in keys:
-            if key_obj['value'] == key_value:
+            if key_channel(key_obj) == channel and key_obj['value'] == key_value:
                 if success:
                     key_obj['error_count'] = 0
                 else:
@@ -215,7 +220,7 @@ class KeyManager:
                         if key_obj['status'] == 'active':
                             key_obj['status'] = 'disabled'
                             reason = "配额耗尽" if force_disable else "错误次数过多"
-                            logger.warning(f"API Key {key_value[:8]}... 已因“{reason}”被自动禁用。")
+                            logger.warning(f"渠道 {channel} 的 Key 已因“{reason}”被自动禁用。")
                 # 记账同时更新最后使用时间（此前该字段从不更新，页面展示会误导）
                 key_obj['last_used'] = datetime.now().isoformat(timespec="seconds")
                 self.save_config(self.config)
@@ -226,7 +231,7 @@ class KeyManager:
         keys = self.config.get('keys', [])
         reset_count = 0
         for key_obj in keys:
-            if key_type and key_obj.get('type') != key_type:
+            if key_type and key_channel(key_obj) != key_type:
                 continue
             if key_obj.get('status') == 'disabled':
                 key_obj['status'] = 'active'
@@ -241,7 +246,7 @@ class KeyManager:
         keys = self.config.get('keys', [])
         target_keys = []
         for i, key_obj in enumerate(keys):
-            if key_obj.get('type') == key_type:
+            if key_channel(key_obj) == key_type:
                 target_keys.append((i, key_obj))
         
         if index < 1 or index > len(target_keys):
@@ -254,7 +259,7 @@ class KeyManager:
 
     @_serialized(refresh=True)
     def set_key_error_limit(self, key_type: str, index: int, limit: int) -> bool:
-        keys = [key for key in self.config.get('keys', []) if key.get('type') == key_type]
+        keys = [key for key in self.config.get('keys', []) if key_channel(key) == key_type]
         if index < 1 or index > len(keys):
             return False
         keys[index - 1]['max_errors'] = limit
@@ -267,16 +272,16 @@ class KeyManager:
         keys = self.config.get('keys', [])
         target_keys = []
         for i, key_obj in enumerate(keys):
-            if key_obj.get('type') == key_type:
+            if key_channel(key_obj) == key_type:
                 target_keys.append((i, key_obj))
         
         if index < 1 or index > len(target_keys):
             return False
         
-        real_index, key_obj = target_keys[index - 1]
+        real_index, _ = target_keys[index - 1]
         del self.config['keys'][real_index]
         self.save_config(self.config)
-        logger.info(f"已删除渠道 {key_type} 的第 {index} 个 Key: {key_obj['value'][:8]}...")
+        logger.info(f"已删除渠道 {key_type} 的第 {index} 个 Key")
         return True
 
     @_serialized(refresh=True)
@@ -284,7 +289,7 @@ class KeyManager:
         """删除指定渠道的所有 Key，返回删除数量"""
         keys = self.config.get('keys', [])
         original_count = len(keys)
-        self.config['keys'] = [k for k in keys if k.get('type') != key_type]
+        self.config['keys'] = [k for k in keys if key_channel(k) != key_type]
         deleted_count = original_count - len(self.config['keys'])
         if deleted_count > 0:
             self.save_config(self.config)

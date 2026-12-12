@@ -102,7 +102,7 @@ class _DrawActionMixin:
             await self.ctx.send.text(message, stream_id)
             return True
         except Exception as exc:
-            logger.warning(f"发送{self.action_name}文本消息失败: {exc}")
+            logger.warning(f"发送{self.action_name}文本消息失败: {type(exc).__name__}")
             return False
 
     async def _send_wait_message(self) -> None:
@@ -121,7 +121,7 @@ class _DrawActionMixin:
                 sync_to_maisaka_history=True,
             )
         except Exception as exc:
-            logger.error(f"图片发送失败: {exc}")
+            logger.error(f"图片发送失败: {type(exc).__name__}")
             return False
 
         return self._interpret_send_result(result)
@@ -259,7 +259,7 @@ class ImageGenerateAction(_DrawActionMixin, BaseAction):
 
     async def _draw_and_send(self, prompt: str,
                              budget: Optional[TimeBudget] = None) -> Tuple[bool, str]:
-        logger.info(f"执行绘图 Action，Prompt: {prompt}")
+        logger.info("执行绘图 Action")
 
         try:
             # 有图则走图生图
@@ -280,11 +280,11 @@ class ImageGenerateAction(_DrawActionMixin, BaseAction):
                         logger.info("Action 检测到图片输入，将执行图生图模式。")
                         images.append(source)
                 except BudgetExpiredError as e:
-                    logger.warning(f"时间预算耗尽，已取消本次生成: {e}")
+                    logger.warning(f"时间预算耗尽，已取消本次生成: {type(e).__name__}")
                     await self._send_text("❌ 生成耗时超出本次处理预算，已取消，请重试。")
                     return False, "生成超时未发送"
                 except Exception as e:
-                    logger.warning(f"尝试提取图片输入失败: {e}")
+                    logger.warning(f"尝试提取图片输入失败: {type(e).__name__}")
 
             img_data, error = await self._draw(prompt, images, budget=budget)
 
@@ -305,7 +305,7 @@ class ImageGenerateAction(_DrawActionMixin, BaseAction):
             return True, "图片已经生成并发送"
 
         except Exception as e:
-            logger.error(f"Action 绘图异常: {e}")
+            logger.error(f"Action 绘图异常: {type(e).__name__}")
             await self._send_text(f"绘图过程中发生了错误: {e}")
             return False, f"绘图过程中发生错误: {e}"
 
@@ -414,7 +414,7 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
                         return original_prompt
 
                     template = self.get_config(self.polish_template_key, "") or self.polish_template_default
-                    logger.info(f"正在润色{self.feature_name}提示词: {scene_request}")
+                    logger.info(f"正在润色{self.feature_name}提示词")
                     generate_kwargs = {
                         "prompt": self._render_polish_template(template, scene_request),
                         "task_name": model_name,
@@ -439,11 +439,11 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
                     response = result.get("response")
                     if result.get("success") and isinstance(response, str) and response.strip():
                         final_prompt = self._assemble_polished_prompt(response, identity_prompt)
-                        logger.debug(f"润色完成: {scene_request} -> {final_prompt}")
+                        logger.debug(f"润色完成，共 {len(final_prompt)} 字符")
                         return final_prompt
                     logger.warning(f"润色未返回有效结果（第 {attempt}/3 次）")
             except Exception as exc:
-                logger.warning(f"润色提示词时出错（第 {attempt}/3 次）: {exc}")
+                logger.warning(f"润色提示词时出错（第 {attempt}/3 次）: {type(exc).__name__}")
             if attempt < 3:
                 logger.info(f"准备重试{self.feature_name}提示词润色（第 {attempt + 1}/3 次）")
 
@@ -496,16 +496,16 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
         cleaned_user_action = str(user_action or "").strip()
         if cleaned_user_action:
             action = cleaned_user_action
-            logger.info(f"使用用户指定的动作: {action}")
+            logger.info("使用用户指定的动作")
         else:
             picked = self._pick_random_action(random_pool)
             if picked:
                 action = picked
-                logger.info(f"随机选择动作: {action}")
+                logger.info("随机选择动作")
             else:
                 action = fallback
                 self._free_improvise = True
-                logger.info(f"兜底随机池为空，将由润色模型自由构思（回退动作: {action}）")
+                logger.info("随机池为空，将由润色模型自由构思")
 
         base_prompt = self._identity_prompt()
         return f"{base_prompt}, {action}" if base_prompt else action
@@ -541,7 +541,7 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
             await self._send_wait_message()
             return await coro_factory(ref_image_path, user_action, budget)
         except Exception as e:
-            logger.error(f"{self.feature_name} Tool Error: {e}")
+            logger.error(f"{self.feature_name} Tool Error: {type(e).__name__}")
             await self._send_text(f"处理{self.feature_name}时发生了错误: {e}")
             return False, str(e)
 
@@ -591,7 +591,7 @@ class SelfieGenerateAction(_SelfieActionBase):
             )
             full_prompt = await self._polish_with_budget(full_prompt, budget)
 
-            logger.info(f"Generating selfie with prompt: {full_prompt}")
+            logger.info("准备生成自拍")
             img_data, error = await self._draw(full_prompt, [image_bytes], budget=budget)
 
             if not img_data:
@@ -610,7 +610,7 @@ class SelfieGenerateAction(_SelfieActionBase):
             return True, "自拍已经生成并发送"
 
         except Exception as e:
-            logger.error(f"Selfie Tool Error: {e}")
+            logger.error(f"Selfie Tool Error: {type(e).__name__}")
             await self._send_text(f"处理自拍时发生了错误: {e}")
             return False, f"处理自拍时发生错误: {e}"
 
@@ -690,7 +690,7 @@ class SelfieVideoAction(_SelfieActionBase):
                 "面向镜头自然微笑并轻微点头",
             )
             full_prompt = await self._polish_with_budget(full_prompt, budget)
-            logger.info(f"Generating selfie video with prompt: {full_prompt}")
+            logger.info("准备生成自拍视频")
 
             endpoints = build_video_endpoints(logger=logger)
             if not endpoints:
@@ -742,6 +742,6 @@ class SelfieVideoAction(_SelfieActionBase):
                 return False, f"视频发送失败: {send_error}"
 
         except Exception as e:
-            logger.error(f"Selfie Video Tool Error: {e}")
+            logger.error(f"Selfie Video Tool Error: {type(e).__name__}")
             await self._send_text(f"录制视频时发生了错误: {e}")
             return False, f"录制视频时发生错误: {e}"

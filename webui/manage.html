@@ -422,6 +422,54 @@
     align-self: center;
     font-size: 13px;
   }
+  .stats-overview {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border: 1px solid var(--maibot-border);
+    border-radius: var(--maibot-radius);
+    margin: 16px 0 22px;
+    background: var(--maibot-surface);
+  }
+  .stats-overview > div {
+    padding: 14px 16px;
+    overflow-wrap: anywhere;
+  }
+  .stats-overview dt {
+    color: var(--maibot-muted);
+  }
+  .stats-overview dd {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+  }
+  .stats-overview .subline { font-weight: 400; }
+  .stats-overview, .stats-table {
+    font-variant-numeric: tabular-nums;
+  }
+  .stats-errors {
+    display: flex;
+    gap: 6px 16px;
+    flex-wrap: wrap;
+    margin: 8px 0 16px;
+  }
+  .stats-errors span {
+    white-space: nowrap;
+  }
+  .stats-table progress {
+    display: block;
+    margin-top: 6px;
+    width: 100%;
+    max-width: 180px;
+    height: 9px;
+    accent-color: var(--maibot-primary);
+  }
+  @media (max-width: 680px) {
+    .stats-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stats-overview > div { padding: 10px; }
+    .stats-overview dd { font-size: 19px; }
+    .stats-table .record-name { font-size: 16px; font-weight: 600; }
+    .stats-table td:last-child::before { content: "未成功原因　"; color: var(--maibot-muted); }
+  }
   .banana-progress {
     margin-bottom: 16px;
     padding: 12px 16px;
@@ -549,7 +597,7 @@
   <header class="header">
     <div>
       <h1>Gemini 绘图管理</h1>
-      <p class="muted">管理渠道、提示词和 Key，查看每次绘图的结果。</p>
+      <p class="muted">管理渠道、提示词和 Key，查看绘图记录与渠道统计。</p>
     </div>
     <button class="maibot-button" id="refresh">刷新</button>
   </header>
@@ -566,6 +614,7 @@
     <button class="maibot-button" data-kind="history">
       绘图记录 <span class="count" id="count-history">—</span>
     </button>
+    <button class="maibot-button" data-kind="statistics">渠道统计</button>
     <span class="muted key-summary"
       >共 <span id="count-keys">—</span> 个 Key</span
     >
@@ -580,7 +629,21 @@
     <button class="maibot-button" data-media="video">视频渠道</button>
   </nav>
   <p id="channel-order-hint" class="muted">列表按请求顺序从小到大排列，未设置的排在最后。图片和视频分别排序；插入新顺序时，同类渠道自动后移。</p>
-  <div class="toolbar">
+  <section id="statistics" aria-label="图片渠道统计" hidden>
+    <nav class="tabs" aria-label="统计范围">
+      <button class="maibot-button" data-period="24h">最近 24 小时</button>
+      <button class="maibot-button" data-period="7d">最近 7 天</button>
+      <button class="maibot-button" data-period="30d">最近 30 天</button>
+    </nav>
+    <div id="stats-content" hidden>
+      <p id="stats-window" class="muted"></p>
+      <dl class="stats-overview" id="stats-overview"></dl>
+      <h2>渠道表现</h2>
+      <p class="muted">一次请求可以尝试多个渠道或 Key。下表按尝试次数排序。P95 表示 95% 的耗时不超过这个值。</p>
+      <div class="stats-errors" id="stats-errors"></div>
+    </div>
+  </section>
+  <div class="toolbar" id="list-toolbar">
     <form id="search-form" class="search">
       <input
         class="maibot-input"
@@ -672,7 +735,7 @@
       </tbody>
     </table>
   </div>
-  <footer class="pager">
+  <footer class="pager" id="list-pager">
     <span id="total" class="muted"></span>
     <div>
       <button class="maibot-button" id="prev">上一页</button
@@ -711,10 +774,12 @@
       keys: "Key",
       banana: "大香蕉词库",
       history: "绘图记录",
+      statistics: "渠道统计",
     };
     let kind = "channels",
       mediaType = "all",
       historyStatus = "all",
+      period = "24h",
       search = "",
       page = 1,
       pages = 1,
@@ -806,7 +871,7 @@
       $("fields").replaceChildren();
       Object.keys(inputs).forEach((name) => delete inputs[name]);
     }
-    async function navigate(nextKind, nextSearch, nextPage, nextMedia = mediaType, nextStatus = historyStatus) {
+    async function navigate(nextKind, nextSearch, nextPage, nextMedia = mediaType, nextStatus = historyStatus, nextPeriod = period) {
       if (busy || !(await mayDiscard())) return;
       setBusy(true);
       try {
@@ -816,6 +881,7 @@
           page: nextPage,
           media_type: nextMedia,
           status: nextStatus,
+          period: nextPeriod,
         });
       } catch (error) {
         showError(error);
@@ -833,12 +899,18 @@
       setBusy(true);
       $("error").hidden = true;
       try {
-        const result = await call("query", "list", { kind, search, page, media_type: mediaType, status: historyStatus });
-        page = result.page;
-        pages = result.pages;
+        const result = kind === "statistics"
+          ? await call("query", "statistics", { period })
+          : await call("query", "list", { kind, search, page, media_type: mediaType, status: historyStatus });
         Object.entries(result.counts).forEach(
           ([name, count]) => { if ($("count-" + name)) $("count-" + name).textContent = count; },
         );
+        if (kind === "statistics") {
+          renderStatistics(result);
+          return;
+        }
+        page = result.page;
+        pages = result.pages;
         $("total").textContent =
           `共 ${result.total} 条${search ? "匹配记录" : ""}`;
         $("page-info").textContent = `${page} / ${pages}`;
@@ -865,6 +937,66 @@
       cell.colSpan = 4;
       row.append(cell);
       return row;
+    }
+    function renderStatistics(result) {
+      const { summary, channels, errors } = result;
+      const percent = (value, total) => total ? (100 * value / total).toFixed(1) + "%" : "—";
+      const seconds = (value) => value == null ? "—" : value.toFixed(1) + " 秒";
+      const metric = (label, value, detail) => {
+        const item = text("div", "");
+        const number = text("dd", value);
+        number.append(text("div", detail, "subline"));
+        item.append(text("dt", label), number);
+        return item;
+      };
+      $("stats-content").hidden = false;
+      $("stats-window").textContent =
+        `${formatTime(result.start)} 至 ${formatTime(result.end)} · 按开始时间统计已结束的绘图，含取消和中断，排除渠道测试。历史最多保留 ${result.limit} 条已结束记录。`;
+      $("stats-overview").replaceChildren(
+        metric("绘图请求", summary.total + " 次", `确认发出 ${summary.sent} 次`),
+        metric("生成成功率", percent(summary.success, summary.total), `成功 ${summary.success} 次`),
+        metric("首次尝试成功率", percent(summary.first_success, summary.total), `首次成功 ${summary.first_success} 次`),
+        metric("平均总耗时", seconds(summary.average_seconds), "P95 " + seconds(summary.p95_seconds)),
+      );
+      const totalAttempts = channels.reduce((sum, channel) => sum + channel.total, 0);
+      const totalErrors = errors.reduce((sum, [, count]) => sum + count, 0);
+      $("stats-errors").replaceChildren(
+        text("strong", `共尝试 ${totalAttempts} 次，其中 ${totalErrors} 次未成功`),
+        ...errors.map(([reason, count]) => text("span", `${reason} · ${count}`, "muted")),
+      );
+      $("columns").replaceChildren(...["图片渠道", "成功率", "尝试耗时", "未成功原因"].map((title) => {
+        const cell = text("th", title);
+        cell.scope = "col";
+        return cell;
+      }));
+      const table = $("table-wrap").querySelector("table");
+      table.classList.add("stats-table");
+      table.setAttribute("aria-label", "图片渠道表现");
+      $("rows").replaceChildren();
+      if (!channels.length) {
+        $("rows").append(emptyRow(summary.total
+          ? "这些绘图在调用渠道之前已结束。"
+          : "此时间段内暂无已结束的绘图，请切换时间范围或稍后刷新。"));
+        return;
+      }
+      for (const channel of channels) {
+        const row = document.createElement("tr");
+        row.dataset.record = channel.channel;
+        const name = text("td", "");
+        name.append(text("div", channel.channel, "record-name"),
+          text("div", `尝试 ${channel.total} 次 · 成功 ${channel.success} 次`, "subline"));
+        const rate = text("td", percent(channel.success, channel.total));
+        const bar = document.createElement("progress");
+        bar.max = channel.total;
+        bar.value = channel.success;
+        bar.setAttribute("aria-label", channel.channel + " 成功率");
+        rate.append(bar);
+        const duration = text("td", "平均 " + seconds(channel.average_seconds));
+        duration.append(text("div", "P95 " + seconds(channel.p95_seconds), "subline"));
+        const reasons = channel.errors.map(([label, count]) => `${label} × ${count}`);
+        row.append(name, rate, duration, text("td", reasons.join("、") || "无"));
+        $("rows").append(row);
+      }
     }
     function renderRows(rows) {
       const titles =
@@ -998,6 +1130,7 @@
             page: 1,
             pages: record.key_pages,
             hasInlineKey: record.has_inline_key,
+            duplicateInline: record.duplicate_inline_key,
           });
           cell.append(panel);
           keyRow.append(cell);
@@ -1017,7 +1150,9 @@
       panel.append(heading);
       if (options.hasInlineKey)
         panel.append(
-          text("p", "另有内联 Key，可在“编辑渠道”中维护。", "muted"),
+          text("p", options.duplicateInline
+            ? "内联 Key 与本渠道的托管 Key 重复，已合并请求并沿用托管状态。可在“编辑渠道”中清除内联 Key。"
+            : "另有内联 Key，可在“编辑渠道”中维护。", "muted"),
         );
       if (!rows.length) panel.append(text("p", "未配置独立 Key。", "muted"));
       rows.forEach((record) => {
@@ -1106,6 +1241,7 @@
             page: result.page,
             pages: result.pages,
             hasInlineKey: keyPanels.get(channel)?.record.has_inline_key,
+            duplicateInline: keyPanels.get(channel)?.record.duplicate_inline_key,
           });
       } catch (error) {
         showError(error);
@@ -1751,13 +1887,21 @@
     document.querySelectorAll("[data-media]").forEach((button) => {
       button.onclick = () => navigate("channels", search, 1, button.dataset.media);
     });
+    document.querySelectorAll("[data-period]").forEach((button) => {
+      button.onclick = () => navigate("statistics", "", 1, mediaType, historyStatus, button.dataset.period);
+    });
     $("history-status").onchange = () => navigate("history", search, 1, mediaType, $("history-status").value);
     window.maibot.ready
       .then(() => {
         const state = window.maibot.page.state || {};
-        kind = ["prompts", "banana", "history"].includes(state.kind)
+        kind = ["prompts", "banana", "history", "statistics"].includes(state.kind)
           ? state.kind
           : "channels";
+        period = ["7d", "30d"].includes(state.period) ? state.period : "24h";
+        $("statistics").hidden = kind !== "statistics";
+        $("list-toolbar").hidden = $("list-pager").hidden = kind === "statistics";
+        document.querySelectorAll("[data-period]").forEach((button) =>
+          button.setAttribute("aria-pressed", String(button.dataset.period === period)));
         mediaType = ["image", "video"].includes(state.media_type) ? state.media_type : "all";
         historyStatus = ["running", "success", "failed", "cancelled", "interrupted"].includes(state.status) ? state.status : "all";
         $("history-status").value = historyStatus;
@@ -1781,7 +1925,7 @@
                 ? "搜索所属渠道或状态"
                 : "搜索名称、模型或地址";
         $("add").textContent = "添加" + labels[kind];
-        $("add").hidden = ["banana", "history"].includes(kind);
+        $("add").hidden = ["banana", "history", "statistics"].includes(kind);
         $("update-banana").hidden = kind !== "banana";
         $("banana-meta").hidden = kind !== "banana";
         document

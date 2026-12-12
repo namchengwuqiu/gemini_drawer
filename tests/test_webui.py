@@ -105,7 +105,7 @@ def test_key_edit_keeps_latest_usage_state_order_and_unknown_fields(store):
     keys.add_keys(["test-secret-key-two"], "google")
     detail = web.detail("keys", web.list_records("keys")["rows"][0]["id"])
     old_data, old_config = data.data_file.read_bytes(), config.read_bytes()
-    keys.record_key_usage("test-secret-key-one", False, force_disable=True)
+    keys.record_key_usage("test-secret-key-one", False, force_disable=True, channel="google")
     # 记账会更新 last_used；页面编辑必须保留这次记账后的最新值
     latest_last_used = json.loads(keys.keys_file.read_text())["keys"][0]["last_used"]
     assert latest_last_used != "yesterday"
@@ -188,7 +188,7 @@ def test_unknown_channel_url_requires_explicit_protocol(store):
 def test_concurrent_usage_updates_and_new_records_are_not_lost(store):
     web, data, keys, _ = store
     def record_usage(_):
-        keys.record_key_usage("test-secret-key-one", False)
+        keys.record_key_usage("test-secret-key-one", False, channel="google")
     def add_prompt(index):
         web.change("prompts", "save", f"并发{index}", "", {"text": "提示词"})
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -494,3 +494,25 @@ def test_invalid_channel_image_size_does_not_write(store, patch, message):
             **patch,
         })
     assert data.data_file.read_bytes() == before
+
+
+def test_inferred_key_cannot_be_added_twice_and_remains_editable(store):
+    web, _, keys, _ = store
+    keys.save_config({"keys": [{"value": "legacy", "status": "active"}]})
+    with pytest.raises(ValueError, match="已存在"):
+        web.change("keys", "save", "", "", {"value": "legacy", "type": "google"})
+    row, = web.list_records("keys")["rows"]
+    web.change("keys", "save", row["id"], row["version"], {"max_errors": 9})
+    key, = keys.get_all_keys()
+    assert key["type"] == "google" and key["max_errors"] == 9
+
+
+def test_inline_duplicate_warning_is_channel_scoped_and_masked(store):
+    web, data, keys, _ = store
+    data.add_channel("other", {"url": "https://example.com/other"})
+    keys.add_keys(["legacy-secret"], "other")
+    assert not web.list_records("channels")["rows"][0]["duplicate_inline_key"]
+    keys.add_keys(["legacy-secret"], "google")
+    result = web.list_records("channels")
+    assert result["rows"][0]["duplicate_inline_key"]
+    assert "legacy-secret" not in json.dumps(result)

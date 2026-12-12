@@ -15,9 +15,9 @@ from .channel_url import (
     parse_channel_url,
 )
 from .image_size import normalize_image_size
-from .endpoints import _channel_fields, _make_endpoint
+from .endpoints import _channel_fields, _make_endpoint, available_keys
 from .channel_order import MAX_REQUEST_ORDER, channel_order_key, reposition_channel, request_order
-from .managers import DataManager, KeyManager
+from .managers import DataManager, KeyManager, key_channel
 from .history import DrawingHistoryStore
 from .prompt_references import minimum_reference_images
 from .protocols import IMAGE_PROTOCOLS, VIDEO_PROTOCOLS, normalize_protocol
@@ -42,10 +42,6 @@ def _version(kind: str, value: Any) -> str:
 
 def _masked(value: str) -> str:
     return value[:4] + "••••" + value[-4:] if len(value) > 12 else "••••••••"
-
-
-def _key_channel(key: Dict[str, Any]) -> str:
-    return key.get("type") or ("bailili" if key["value"].startswith("sk-") else "google")
 
 
 def _channel(info: Any) -> Dict[str, Any]:
@@ -106,12 +102,10 @@ class DrawerWebUI:
             fields = _channel_fields(_channel(raw))
             if not fields.url:
                 raise ValueError("请先保存渠道 API 地址。")
-            key = fields.key or next((item["value"] for item in keys.get("keys", [])
-                                     if _key_channel(item) == record_id and item.get("status") == "active"
-                                     and item["value"]), "")
-            if not key:
+            pair = next(available_keys({record_id: fields}, keys.get("keys", [])), None)
+            if pair is None:
                 raise ValueError("此渠道没有可用 Key，请先添加或启用一个 Key。")
-            return _make_endpoint(record_id, key, fields), fields.is_video
+            return _make_endpoint(record_id, pair[1], fields), fields.is_video
 
     @staticmethod
     def _collection(kind: str, data: Dict[str, Any], keys: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,19 +115,23 @@ class DrawerWebUI:
             return data.get(kind, {})
         raise ValueError("不支持的数据类型。")
 
+    def _include_counts(self, result: dict) -> dict:
+        # 其他配置损坏时仍然可以查询绘图历史和统计。
+        try:
+            with self.data.lock, self.keys.lock:
+                result["counts"].update(self._counts(*self._snapshot()))
+        except (OSError, ValueError):
+            pass
+        return result
+
+    def statistics(self, period: str) -> dict:
+        return self._include_counts(self._history().statistics(period))
+
     def list_records(self, kind: str, search: str = "", page: int = 1,
                      channel: str = "", unassigned: bool = False, media_type: str = "all",
                      status: str = "all") -> Dict[str, Any]:
         if kind == "history":
-            result = self._history().list_records(search, page, status)
-            # 其他配置损坏时仍然可以查询绘图历史。
-            try:
-                with self.data.lock, self.keys.lock:
-                    data, keys = self._snapshot()
-                    result["counts"].update(self._counts(data, keys))
-            except (OSError, ValueError):
-                pass
-            return result
+            return self._include_counts(self._history().list_records(search, page, status))
         if media_type not in ("all", "image", "video"):
             raise ValueError("渠道类型只支持全部、图片或视频。")
         if type(page) is not int or page < 1:
@@ -162,11 +160,12 @@ class DrawerWebUI:
                 return result
             key_rows = [
                 {"id": record_id, "version": _version("keys", raw), "name": _masked(raw["value"]),
-                 "channel": _key_channel(raw), "status": raw.get("status", "active"),
+                 "channel": key_channel(raw), "status": raw.get("status", "active"),
                  "error_count": raw.get("error_count", 0), "max_errors": raw.get("max_errors", 5),
                  "last_used": raw.get("last_used")}
                 for record_id, raw in self._collection("keys", data, keys).items()
             ]
+            managed = {(key_channel(k), k["value"]) for k in keys.get("keys", [])}
             grouped_keys: Dict[str, list] = {}
             for row in key_rows:
                 grouped_keys.setdefault(row["channel"], []).append(row)
@@ -193,7 +192,8 @@ class DrawerWebUI:
                     channel_keys = grouped_keys.get(name, [])
                     row.update(keys=channel_keys[:5], key_count=len(channel_keys),
                                key_pages=max(1, (len(channel_keys) + 19) // 20),
-                               has_inline_key=bool(info.get("key")))
+                               has_inline_key=bool(info.get("key")),
+                               duplicate_inline_key=(name, info.get("key")) in managed)
                 elif kind == "prompts":
                     text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
                     row.update(name=name, preview=text[:160], length=len(text))
@@ -280,7 +280,7 @@ class DrawerWebUI:
                 has_key = bool(payload.pop("key", ""))
                 payload["key"] = ""
             elif kind == "keys":
-                payload = {"type": _key_channel(raw), "status": raw.get("status", "active"),
+                payload = {"type": key_channel(raw), "status": raw.get("status", "active"),
                            "max_errors": raw.get("max_errors", 5), "value": ""}
                 has_key = True
             else:
@@ -339,9 +339,9 @@ class DrawerWebUI:
                 collection[record_id] = info
             else:
                 new_key = self._validate_key(old, payload, data)
-                identity_changed = old is None or (old.get("value"), old.get("type")) != (new_key["value"], new_key["type"])
+                identity_changed = old is None or (old.get("value"), key_channel(old)) != (new_key["value"], new_key["type"])
                 if identity_changed and any(
-                    (key["value"], key.get("type")) == (new_key["value"], new_key["type"])
+                    (key["value"], key_channel(key)) == (new_key["value"], new_key["type"])
                     for key_id, key in collection.items() if key_id != record_id
                 ):
                     raise ValueError("该 Key 已存在，请编辑现有记录。")
@@ -455,6 +455,8 @@ class DrawerWebUI:
         if set(payload) - {"value", "type", "status", "max_errors"}:
             raise ValueError("Key 使用统计只能通过重置操作修改。")
         info = deepcopy(old) if old is not None else {"status": "active", "error_count": 0, "last_used": None, "max_errors": 5}
+        if old is not None:
+            info["type"] = key_channel(old)
         patch = deepcopy(payload)
         if not patch.get("value"):
             patch.pop("value", None)
@@ -466,7 +468,7 @@ class DrawerWebUI:
         if not isinstance(channel, str) or not channel.strip():
             raise ValueError("请输入 Key 所属渠道。")
         # 已删除渠道的存量 Key 允许编辑或删除；新归属必须是现有渠道。
-        if channel not in data.get("channels", {}) and (old is None or channel != _key_channel(old)):
+        if channel not in data.get("channels", {}) and (old is None or channel != key_channel(old)):
             raise ValueError("所属渠道不存在，请先添加渠道。")
         if info.get("status") not in {"active", "disabled"}:
             raise ValueError("Key 状态只能是 active 或 disabled。")

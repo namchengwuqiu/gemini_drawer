@@ -43,7 +43,7 @@ from ..core.channel_url import (
     is_gemini_suffix,
     split_url_and_model,
 )
-from ..core.managers import key_manager, data_manager
+from ..core.managers import key_manager, data_manager, key_channel
 from ..core.prompt_references import minimum_reference_images
 from ..core.protocols import (
     IMAGE_PROTOCOLS, PROTOCOL_AUTO_WORDS, VIDEO_PROTOCOLS,
@@ -102,7 +102,7 @@ class ChannelListKeysCommand(BaseAdminCommand):
 
         grouped_keys = {}
         for k in all_keys:
-            ctype = k.get('type', 'unknown')
+            ctype = key_channel(k)
             if ctype not in grouped_keys:
                 grouped_keys[ctype] = []
             grouped_keys[ctype].append(k)
@@ -117,7 +117,7 @@ class ChannelListKeysCommand(BaseAdminCommand):
             channel_lines = [f"🔷 **{channel}** (可用: {active_count}/{len(keys)})"]
             for i, k in enumerate(keys):
                 status_icon = "✅" if k['status'] == 'active' else "❌"
-                masked_key = k['value'][:8] + "..." + k['value'][-4:]
+                masked_key = k['value'][:4] + "..." + k['value'][-4:] if len(k['value']) > 12 else "••••••••"
                 err_info = f"(错误: {k.get('error_count', 0)})" if k.get('error_count', 0) > 0 else ""
                 max_errors = k.get('max_errors', 5)
                 limit_info = f" [上限: {'∞' if max_errors == -1 else max_errors}]"
@@ -486,8 +486,7 @@ class ToggleChannelCommand(BaseAdminCommand):
             return True, "缺少参数", True
 
         channels = data_manager.get_channels()
-        target_found = False
-        
+
         if name in channels:
             channel_info = channels[name]
             if isinstance(channel_info, str):
@@ -495,7 +494,6 @@ class ToggleChannelCommand(BaseAdminCommand):
                 channel_info = {"url": url, "key": key}
             channel_info["enabled"] = is_enable
             data_manager.update_channel(name, channel_info)
-            target_found = True
         else:
             await self._send_text(f"❌ 未找到渠道 `{name}`。")
             return True, "渠道不存在", True

@@ -188,7 +188,7 @@ async def test_selfie_200_without_result_respects_media_type(runtime, monkeypatc
         runtime.send.image.assert_awaited_once()
         runtime.send.custom.assert_not_awaited()
         assert runtime.http_sends == []
-        runtime.records.assert_called_once_with('second-key', True, False)
+        runtime.records.assert_called_once_with('second-key', True, False, channel='second')
         assert not runtime.plugin._media_is_pending('stream-1')
         assert runtime.plugin._media_cooldown_remaining('stream-1') > 0
         return

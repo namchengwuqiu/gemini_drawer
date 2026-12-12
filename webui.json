@@ -6,7 +6,7 @@
     {
       "id": "manage",
       "title": "Gemini 绘图管理",
-      "description": "管理绘图渠道、提示词与 API Key，查看每次绘图记录。",
+      "description": "管理绘图渠道、提示词与 API Key，查看绘图记录与渠道统计。",
       "placement": "sidebar",
       "icon": "database",
       "mode": "custom",
@@ -60,6 +60,17 @@
               "type": "string",
               "required": true,
               "max_length": 1024
+            }
+          }
+        },
+        "statistics": {
+          "api": "drawer_statistics",
+          "version": "1",
+          "parameters": {
+            "period": {
+              "type": "string",
+              "required": true,
+              "choices": ["24h", "7d", "30d"]
             }
           }
         },

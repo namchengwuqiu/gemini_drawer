@@ -155,7 +155,7 @@ async def test_no_key_or_stale_version_never_submits(plugin, monkeypatch):
     assert not (await start(plugin, version="stale"))["ok"]
     data_manager.data["channels"]["chosen"].pop("key")
     data_manager.save_data()
-    key_manager.record_key_usage("second-chosen-secret", False, force_disable=True)
+    key_manager.record_key_usage("second-chosen-secret", False, force_disable=True, channel="chosen")
     result = await start(plugin)
     assert not result["ok"] and "没有可用 Key" in result["message"]
     assert generate.await_count == 0 and not plugin._channel_tests.jobs
@@ -271,3 +271,16 @@ def test_ui_contract_marks_generation_as_action_and_result_as_query():
     assert page["actions"]["test_channel"]["api"] == "drawer_test_channel"
     assert page["queries"]["channel_test_status"]["api"] == "drawer_channel_test_status"
     assert "test_channel" not in page["queries"]
+
+
+async def test_channel_test_skips_disabled_inline_and_accounts_correct_channel(plugin, mock_http):
+    key_manager.add_keys(["chosen-secret"], "chosen")
+    key_manager.record_key_usage("chosen-secret", False, force_disable=True, channel="chosen")
+    key_manager.add_keys(["second-chosen-secret"], "other")
+    mock_http["handler"] = lambda _: response()
+    state = await finish(plugin, await start(plugin))
+    assert state["status"] == "success"
+    assert mock_http["requests"][0].url.params["key"] == "second-chosen-secret"
+    chosen, disabled, other = key_manager.get_all_keys()
+    assert chosen["last_used"] and disabled["status"] == "disabled"
+    assert other["last_used"] is None

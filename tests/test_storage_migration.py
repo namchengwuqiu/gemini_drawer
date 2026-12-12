@@ -204,3 +204,12 @@ def test_direct_deployment_old_root_directory_is_migrated(tmp_path):
     initialize_storage(target, plugin_dir, keys, data)
     assert set(data.get_channels()) == {"direct"}
     assert (target / "video_retry_guard.json").read_bytes() == (legacy / "video_retry_guard.json").read_bytes()
+
+
+def test_legacy_shared_key_migrates_once_per_channel(upgrade):
+    plugin, keys, _, _, _ = upgrade
+    raw = legacy_config()
+    raw["channels"]["custom"]["key"] = "sk-other-test"
+    plugin.normalize_plugin_config(raw)
+    plugin.normalize_plugin_config(raw)
+    assert sorted(k["type"] for k in keys.get_all_keys() if k["value"] == "sk-other-test") == ["custom", "string"]

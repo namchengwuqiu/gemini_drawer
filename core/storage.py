@@ -6,7 +6,7 @@ from typing import Any, Dict, Mapping
 
 import json
 
-from .managers import DataManager, KeyManager
+from .managers import DataManager, KeyManager, key_channel
 from ..utils.config_file import _atomic_write_text
 
 
@@ -117,17 +117,17 @@ def migrate_legacy_config(
         current_data = deepcopy(previous_data)
         if keys._load_error is not None or data._load_error is not None:
             raise ValueError("渠道或 Key 数据无效，已停止配置升级")
-        known_keys = {entry["value"] for entry in current_keys}
+        known_keys = {(key_channel(entry), entry["value"]) for entry in current_keys}
         for name, channel in channels.items():
             if name in current_data["channels"]:
                 continue
             key = channel.pop("key", None)
             if key is not None and not isinstance(key, str):
                 raise ValueError("旧渠道 Key 格式无效，已停止配置升级")
-            if key and key not in known_keys:
+            if key and (name, key) not in known_keys:
                 current_keys.append({"value": key, "type": name, "status": "active", "error_count": 0,
                                      "max_errors": 5, "last_used": None})
-                known_keys.add(key)
+                known_keys.add((name, key))
             current_data["channels"][name] = channel
         for name, prompt in old_prompts.items():
             current_data["prompts"].setdefault(name, deepcopy(prompt))

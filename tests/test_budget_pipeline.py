@@ -19,7 +19,7 @@ class FakeKeyManager:
     def __init__(self):
         self.calls = []
 
-    def record_key_usage(self, key, success, force_disable=False):
+    def record_key_usage(self, key, success, force_disable=False, *, channel):
         self.calls.append({"key": key, "success": success, "force_disable": force_disable})
 
 

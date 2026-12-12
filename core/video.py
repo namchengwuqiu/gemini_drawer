@@ -104,21 +104,12 @@ def describe_video_protocol(endpoint: Dict[str, Any]) -> Tuple[Optional[str], bo
     return detect_video_protocol(endpoint), False
 
 
-async def _record_key_success(api_key: str) -> None:
-    """Key 记账会同步读写 keys.json，放到工作线程执行。
-
-    记账失败只是统计问题，绝不能让异常冒泡回渠道循环造成重复提交（F7）。
-    """
-    try:
-        await asyncio.to_thread(key_manager.record_key_usage, api_key, True)
-    except Exception as e:
-        logger.warning(f"[视频] Key 记账失败（不影响本次结果）: {type(e).__name__}")
-
-
-async def _record_key_failure(api_key: str, *, force_disable: bool) -> None:
+async def _record_key(endpoint: dict, success: bool, *, force_disable: bool = False) -> None:
+    """按渠道独立记账，写入失败不能触发重复提交。"""
     try:
         await asyncio.to_thread(
-            key_manager.record_key_usage, api_key, False, force_disable=force_disable
+            key_manager.record_key_usage, endpoint["key"], success, force_disable=force_disable,
+            channel=endpoint["type"].removeprefix("custom_"),
         )
     except Exception as e:
         logger.warning(f"[视频] Key 记账失败（不影响本次结果）: {type(e).__name__}")
@@ -544,7 +535,7 @@ async def process_video_generation(
             )
 
             if video_data:
-                await _record_key_success(api_key)
+                await _record_key(endpoint, True)
                 return video_data, ""
             else:
                 # API 调用成功但未提取到视频数据
@@ -601,12 +592,12 @@ async def process_video_generation(
                 # 已接收任务由上面的 state 检查保护；传输超时仍走不确定状态分支。
                 pass
             elif e.is_quota_exhausted:
-                await _record_key_failure(api_key, force_disable=True)
+                await _record_key(endpoint, False, force_disable=True)
             elif e.is_rate_limited:
                 # 限流是可恢复冷却，不累计错误次数，避免误禁仍可用的 Key
                 logger.warning(f"[视频] 端点 {endpoint_type} 被限流 (HTTP 429)，不计入 Key 错误次数")
             else:
-                await _record_key_failure(api_key, force_disable=False)
+                await _record_key(endpoint, False)
             logger.warning(
                 f"[视频] 端点 {endpoint_type} 失败: HTTP {e.status_code} (stage={e.stage}): {e.body[:300]}"
             )
@@ -620,7 +611,7 @@ async def process_video_generation(
                 logger.warning(f"[视频] {error}")
                 return None, error
             logger.warning(f"[视频] 端点 {endpoint_type} 失败: {type(e).__name__}: {detail}")
-            await _record_key_failure(api_key, force_disable=False)
+            await _record_key(endpoint, False)
             last_error = f"端点 {endpoint_type}: {detail}"
             await asyncio.sleep(1)
 

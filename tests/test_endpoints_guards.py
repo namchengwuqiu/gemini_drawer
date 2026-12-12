@@ -283,3 +283,17 @@ def test_invalid_stored_request_order_uses_original_order(wire, invalid):
     wire({"a": {"url": OPENAI, "key": "a"},
           "b": {"url": OPENAI, "key": "b", "request_order": invalid}})
     assert [e["key"] for e in ep_mod.build_drawing_endpoints()] == ["a", "b"]
+
+
+@pytest.mark.parametrize("video", [True, False])
+def test_pair_dedup_preserves_channels_and_honors_disabled_keys(wire, video):
+    info = {"url": VIDEO if video else OPENAI, "key": "shared", "is_video": video}
+    wire({"a": info, "b": info, "c": info}, [
+        key("shared", "a"), key("shared", "a"),
+        key("shared", "b"), key("shared", "b", "disabled"),
+        key("backup", "b"), key("backup", "b"),
+    ])
+    build = ep_mod.build_video_endpoints if video else ep_mod.build_drawing_endpoints
+    pairs = [(e["type"], e["key"]) for e in build()]
+    assert pairs == ([("custom_a", "shared"), ("custom_b", "backup"), ("custom_c", "shared")] if video else
+                     [("custom_a", "shared"), ("custom_c", "shared"), ("custom_b", "backup")])

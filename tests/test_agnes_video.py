@@ -334,7 +334,7 @@ async def test_existing_video_pipeline_downloads_result(mock_api, monkeypatch, d
     assert result == base64.b64encode(movie).decode()
     assert error == ""
     assert len(mock_api["requests"]) == 3
-    keys.record_key_usage.assert_called_once_with("test-key", True)
+    keys.record_key_usage.assert_called_once_with("test-key", True, force_disable=False, channel="agnes_video")
 
 
 @pytest.mark.asyncio
@@ -354,8 +354,8 @@ async def test_agnes_failure_can_fall_back_to_existing_chat_video(mock_api, monk
     result, error = await video.process_video_generation("p", None, None, [endpoint(), legacy], None, LOGGER)
     assert (result, error) == (movie, "")
     assert keys.record_key_usage.call_count == 2
-    keys.record_key_usage.assert_any_call("test-key", False, force_disable=False)
-    keys.record_key_usage.assert_any_call("legacy-key", True)
+    keys.record_key_usage.assert_any_call("test-key", False, force_disable=False, channel="agnes_video")
+    keys.record_key_usage.assert_any_call("legacy-key", True, force_disable=False, channel="legacy")
 
 
 @pytest.mark.asyncio
@@ -531,7 +531,7 @@ async def test_agnes_create_gateway_errors_follow_submission_state(
     assert (result, error) == (movie, "")
     assert len(posts) == 2
     # 服务端故障及限流不说明 Key 失效，只有成功渠道记账。
-    keys.record_key_usage.assert_called_once_with("legacy-key", True)
+    keys.record_key_usage.assert_called_once_with("legacy-key", True, force_disable=False, channel="legacy")
 
 
 @pytest.mark.asyncio
@@ -558,7 +558,7 @@ async def test_video_503_failover_is_consistent_across_protocols(mock_api, monke
     assert [(r.method, r.url.host) for r in mock_api["requests"]] == [
         ("POST", "first.example"), ("POST", "second.example"),
     ]
-    keys.record_key_usage.assert_called_once_with("backup-key", True)
+    keys.record_key_usage.assert_called_once_with("backup-key", True, force_disable=False, channel="backup")
 
 
 @pytest.mark.asyncio
@@ -602,7 +602,7 @@ async def test_503_after_creation_keeps_polling_original_task(mock_api, monkeypa
 
     assert await video.process_video_generation("p", None, None, [endpoint(), second], None, LOGGER) == (movie, "")
     assert [r.method for r in mock_api["requests"]] == ["POST", "GET", "GET"]
-    keys.record_key_usage.assert_called_once_with("test-key", True)
+    keys.record_key_usage.assert_called_once_with("test-key", True, force_disable=False, channel="agnes_video")
 
 
 @pytest.mark.asyncio

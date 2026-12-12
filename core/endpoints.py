@@ -11,11 +11,11 @@ Key 有两个来源，都要兼容：
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 
 from .image_size import normalize_image_size
 from .channel_order import channel_order_key
-from .managers import data_manager, key_manager
+from .managers import data_manager, key_channel, key_manager
 from .protocols import normalize_protocol
 from ..providers.base import Endpoint
 
@@ -65,21 +65,24 @@ def _channel_fields(channel_info: Any) -> ChannelFields:
     return ChannelFields("", "", None, True, False, False, None, None)
 
 
-def _resolve_key_channel(key_info: Dict[str, Any]) -> str:
-    """Key 归属的渠道名。早期数据没有 type，按 Key 前缀猜测。"""
-    key_type = key_info.get("type")
-    if key_type:
-        return key_type
-    return "bailili" if str(key_info.get("value", "")).startswith("sk-") else "google"
-
-
-def _active_keys_for(channel_name: str) -> List[str]:
-    """KeyManager 中归属于该渠道且状态正常的 Key。"""
-    return [
-        key_info["value"]
-        for key_info in key_manager.get_all_keys()
-        if key_info.get("status") == "active" and _resolve_key_channel(key_info) == channel_name
-    ]
+def available_keys(
+    channels: Dict[str, ChannelFields], keys: List[Dict[str, Any]]
+) -> Iterator[tuple[str, str]]:
+    """先内联、后托管。同渠道同值只取一次，任何托管禁用记录均优先于内联值。"""
+    seen = {
+        (key_channel(item), item["value"])
+        for item in keys if item.get("status", "active") != "active"
+    }
+    for name, fields in channels.items():
+        pair = name, fields.key
+        if fields.key and pair not in seen:
+            seen.add(pair)
+            yield pair
+    for item in keys:
+        pair = key_channel(item), item["value"]
+        if pair[0] in channels and pair[1] and pair not in seen:
+            seen.add(pair)
+            yield pair
 
 
 def _make_endpoint(name: str, key: str, fields: ChannelFields) -> Dict[str, Any]:
@@ -117,53 +120,34 @@ def build_drawing_endpoints() -> List[Dict[str, Any]]:
     先是所有渠道里内联的 Key（按渠道顺序），再是 KeyManager 里的 Key（按 keys.json 顺序）。
     """
     channels = data_manager.get_channels()
-    endpoints: List[Dict[str, Any]] = []
-
-    # 1. 渠道条目里内联的 Key（兼容旧数据格式）
-    for name, channel_info in channels.items():
-        fields = _channel_fields(channel_info)
-        if fields.is_video or not fields.enabled or not fields.url or not fields.key:
-            continue
-        endpoints.append(_make_endpoint(name, fields.key, fields))
-
-    # 2. KeyManager 管理的 Key，按其所属渠道取 URL / 模型
-    for key_info in key_manager.get_all_keys():
-        if key_info.get("status") != "active":
-            continue
-        channel_name = _resolve_key_channel(key_info)
-        if channel_name not in channels:
-            continue
-
-        fields = _channel_fields(channels[channel_name])
-        if fields.is_video or not fields.enabled or not fields.url:
-            continue
-        endpoints.append(_make_endpoint(channel_name, key_info["value"], fields))
-
+    drawing = {}
+    for name, info in channels.items():
+        fields = _channel_fields(info)
+        if not fields.is_video and fields.enabled and fields.url:
+            drawing[name] = fields
+    endpoints = [
+        _make_endpoint(name, key, drawing[name])
+        for name, key in available_keys(drawing, key_manager.get_all_keys())
+    ]
     return _order_endpoints(endpoints, channels)
 
 
 def build_video_endpoints(logger=None) -> List[Dict[str, Any]]:
-    """构建视频生成端点列表（只取标记为视频的渠道）。"""
-    endpoints: List[Dict[str, Any]] = []
-
+    """视频保持原有渠道顺序，每个渠道内仍优先使用内联 Key。"""
     channels = data_manager.get_channels()
-    for name, channel_info in channels.items():
-        if not isinstance(channel_info, dict):
-            continue
-        fields = _channel_fields(channel_info)
-        if not fields.is_video or not fields.enabled or not fields.url:
-            continue
+    video = {}
+    for name, info in channels.items():
+        fields = _channel_fields(info)
+        if fields.is_video and fields.enabled and fields.url:
+            video[name] = fields
 
-        if fields.key:
-            endpoints.append(_make_endpoint(name, fields.key, fields))
+    grouped: Dict[str, List[str]] = {name: [] for name in video}
+    for name, key in available_keys(video, key_manager.get_all_keys()):
+        grouped[name].append(key)
 
-        managed_keys = _active_keys_for(name)
-        for managed_key in managed_keys:
-            endpoints.append(_make_endpoint(name, managed_key, fields))
-
-        if not fields.key and not managed_keys and logger:
-            logger.warning(
-                f"[视频] 渠道 '{name}' 已启用但未找到有效Key (检查了 key_manager 和 data.json)"
-            )
-
+    endpoints = []
+    for name, keys in grouped.items():
+        if not keys and logger:
+            logger.warning(f"[视频] 渠道 '{name}' 已启用但未找到有效Key (检查了 key_manager 和 data.json)")
+        endpoints.extend(_make_endpoint(name, key, video[name]) for key in keys)
     return _order_endpoints(endpoints, channels)

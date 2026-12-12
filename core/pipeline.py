@@ -35,7 +35,7 @@ from .managers import key_manager
 from .history import current_trace, track_generation
 from ..providers import DrawRequest, Endpoint, describe_protocol, resolve_provider
 from .protocols import normalize_protocol
-from ..utils import MediaTooLargeError, logger, redact_url, safe_json_dumps
+from ..utils import MediaTooLargeError, logger
 from ..utils.limits import MAX_RESULT_BASE64_CHARS
 
 #: lmarena 是无 Key 的中转，不参与 Key 健康度记账
@@ -73,7 +73,10 @@ async def _record(endpoint: Endpoint, success: bool, force_disable: bool = False
     # 记账失败（磁盘满、文件损坏等）只是统计问题：成功生成后的记账异常若
     # 冒泡，会重新进入失败转移循环造成重复提交（F7），因此这里只记警告。
     try:
-        await asyncio.to_thread(key_manager.record_key_usage, endpoint.key, success, force_disable)
+        await asyncio.to_thread(
+            key_manager.record_key_usage, endpoint.key, success, force_disable,
+            channel=endpoint.type.removeprefix("custom_"),
+        )
     except Exception as e:
         logger.warning(f"Key 记账失败（不影响本次生成结果）: {type(e).__name__}")
 
@@ -136,14 +139,14 @@ async def run_drawing(
         provider = resolve_provider(endpoint)
         if provider is None:
             logger.warning(
-                f"无法识别的API地址格式: {redact_url(endpoint.url)}，跳过。"
+                f"端点 {endpoint.type} 的 API 地址格式无法识别，跳过。"
                 f"请检查配置，或用 /渠道设置协议 {endpoint.type.removeprefix('custom_')} <协议> 显式指定。"
             )
             continue
 
         logger.info(
             f"尝试第 {i + 1}/{len(endpoint_list)} 个端点: {endpoint.type} "
-            f"({redact_url(endpoint.url)}) [协议: {protocol}{'' if explicit else '(自动)'}] "
+            f"[协议: {protocol}{'' if explicit else '(自动)'}] "
             f"[等待上限: {endpoint_wait_seconds(endpoint):g}秒]"
         )
 
@@ -159,10 +162,9 @@ async def run_drawing(
             # 慢速网页桥接可单独配置等待上限，不影响其他渠道默认值。
             if endpoint.timeout is not None:
                 call.timeout = endpoint.timeout
-            payload = call.json if call.json is not None else call.data
             logger.info(
-                f"准备向 {endpoint.type} 端点发送请求。URL: {call.safe_url}, "
-                f"Payload: {safe_json_dumps(payload)}"
+                f"端点 {endpoint.type} 准备生成，提示词 {len(request.prompt)} 字符，"
+                f"参考图 {len(request.images)} 张，共 {sum(map(len, request.images))} 字节"
             )
 
             timeout = call.timeout

@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import BytesIO
 from pathlib import Path
@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from PIL import Image
 
+from .history_stats import summarize
 from .managers import data_manager
 from ..utils.log import logger, sanitize_upstream_text, set_request_secrets, reset_request_secrets
 
@@ -80,6 +81,27 @@ class DrawingHistoryStore:
                 SELECT id FROM drawings WHERE status != 'running'
                 ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?
             )""", (MAX_RECORDS,))
+
+    def statistics(self, period: str) -> dict:
+        """按开始时间滚动统计。SQL 只投影计时和尝试数据，不加载提示词或缩略图。"""
+        days = {"24h": 1, "7d": 7, "30d": 30}
+        if not isinstance(period, str) or period not in days:
+            raise ValueError("统计范围只支持最近 24 小时、7 天或 30 天。")
+        end = _now()
+        start = (datetime.fromisoformat(end) - timedelta(days=days[period])).isoformat(timespec="milliseconds")
+        window = {"start": start, "end": end, "limit": MAX_RECORDS}
+        if not self.path.exists():
+            return {**window, "counts": {"history": 0}, **summarize(())}
+        with self._connect() as conn:
+            total = conn.execute("SELECT count(*) FROM drawings").fetchone()[0]
+            rows = conn.execute("""
+                SELECT status, json_extract(payload, '$.elapsed_seconds'),
+                       json_extract(payload, '$.delivery_status'), json_extract(payload, '$.attempts')
+                FROM drawings
+                WHERE started_at BETWEEN ? AND ? AND status != 'running'
+                  AND json_extract(payload, '$.source') != 'channel_test'
+            """, (start, end))
+            return {**window, "counts": {"history": total}, **summarize(rows)}
 
     def list_records(self, search: str = "", page: int = 1, status: str = "all") -> dict:
         if type(page) is not int or page < 1:

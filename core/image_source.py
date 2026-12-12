@@ -19,7 +19,7 @@ from typing import Any, List, Optional, Tuple
 
 from . import host_bridge
 from .guards import message_user_id
-from ..utils import download_image, safe_json_dumps
+from ..utils import download_image
 from ..utils.limits import MAX_INLINE_BASE64_CHARS, MAX_MESSAGE_IMAGES
 
 AVATAR_URL = "https://q1.qlogo.cn/g?b=qq&nk={user_id}&s=640"
@@ -302,7 +302,7 @@ class _SourceImageFinder:
                 if img:
                     return img
             except Exception as e:
-                self._log("warning", f"Error extracting from {label}: {e}")
+                self._log("warning", f"Error extracting from {label}: {type(e).__name__}")
         return None
 
     # ── 各层策略 ────────────────────────────────────────────
@@ -333,7 +333,7 @@ class _SourceImageFinder:
                 if img:
                     return img
         except Exception as e:
-            self._log("warning", f"Failed to fetch reply message via capability: {e}")
+            self._log("warning", f"Failed to fetch reply message via capability: {type(e).__name__}")
 
         # C. 宿主数据库兜底
         try:
@@ -341,7 +341,7 @@ class _SourceImageFinder:
             if img:
                 return img
         except Exception as e:
-            self._log("warning", f"Failed to fetch reply message from DB: {e}")
+            self._log("warning", f"Failed to fetch reply message from DB: {type(e).__name__}")
 
         segments = await self._fetch_qq_reply_segments(reply_to_id)
         img = await extract_first_image_from_segments(segments, self.proxy, self.logger)
@@ -368,12 +368,12 @@ class _SourceImageFinder:
                     if img:
                         return img
             except Exception as e:
-                self._log("warning", f"Failed to fetch current message via capability: {e}")
+                self._log("warning", f"Failed to fetch current message via capability: {type(e).__name__}")
 
             try:
                 return await self._image_from_db(msg_id, "当前消息(数据库回查)")
             except Exception as e:
-                self._log("warning", f"Failed to fetch current message from DB: {e}")
+                self._log("warning", f"Failed to fetch current message from DB: {type(e).__name__}")
         return None
 
     async def _from_at_user(self) -> Optional[bytes]:
@@ -390,7 +390,7 @@ class _SourceImageFinder:
             or getattr(self.message, 'display_message', '')
             or ''
         )
-        self._log("debug", f"[调试] 提取@，当前纯文本: {text[:500]}")
+        self._log("debug", f"[调试] 提取@，文本长度 {len(text)}")
         for user_id in extract_mentioned_ids_from_text(text):
             self._log("info", f"使用 @用户 {user_id} 的头像。")
             return await download_avatar(user_id, self.proxy)
@@ -425,7 +425,7 @@ class _SourceImageFinder:
                     # 回查包含同一消息的全部图片，替换而非追加，避免重复计数。
                     return fetched
         except Exception as e:
-            self._log("warning", f"Failed to fetch current message via capability: {e}")
+            self._log("warning", f"Failed to fetch current message via capability: {type(e).__name__}")
 
         # 回查失败时仍保留消息里能直接读取的图片。
         return images
@@ -469,7 +469,7 @@ class _SourceImageFinder:
                     self._log("info", f"从官方消息能力引用的消息中提取到 {len(images)} 张图片")
                     return images
         except Exception as e:
-            self._log("warning", f"Failed to fetch reply message via capability: {e}")
+            self._log("warning", f"Failed to fetch reply message via capability: {type(e).__name__}")
 
         # C. 数据库兜底（只拿得到第一张）
         try:
@@ -477,7 +477,7 @@ class _SourceImageFinder:
             if img:
                 return [img]
         except Exception as e:
-            self._log("warning", f"Failed to fetch reply message from DB: {e}")
+            self._log("warning", f"Failed to fetch reply message from DB: {type(e).__name__}")
 
         segments = await self._fetch_qq_reply_segments(reply_to_id)
         images = await extract_images_from_segments(segments, self.proxy, self.logger)
@@ -539,14 +539,7 @@ class _SourceImageFinder:
     def _debug_dump_segments(self, segments: Any) -> None:
         if not self.logger:
             return
-        preview = [
-            ({'type': s.type, 'data': s.data} if hasattr(s, 'type') else str(s))
-            for s in normalize_segments(segments)
-        ]
-        try:
-            self.logger.debug(f"[调试] 提取@，当前 segments: {safe_json_dumps(preview)}")
-        except TypeError:
-            self.logger.debug(f"[调试] 提取@，当前 segments: {str(preview)[:500]}")
+        self.logger.debug(f"[调试] 提取@，消息段数量 {len(normalize_segments(segments))}")
 
     async def _fetch_via_capability(self, message_id: Any) -> Optional[dict]:
         if not self.ctx or not getattr(self.ctx, 'message', None):

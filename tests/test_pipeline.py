@@ -29,7 +29,7 @@ class FakeKeyManager:
     def __init__(self):
         self.calls = []
 
-    def record_key_usage(self, key, success, force_disable=False):
+    def record_key_usage(self, key, success, force_disable=False, *, channel):
         self.calls.append({"key": key, "success": success, "force_disable": force_disable})
 
 
@@ -458,3 +458,37 @@ def _logger():
     import logging
 
     return logging.getLogger("test.pipeline")
+
+
+async def test_same_key_different_channel_failure_and_success(mock_http, monkeypatch):
+    from gemini_drawer.core.managers import key_manager
+
+    for name in ("a", "b"):
+        key_manager.add_keys(["shared"], name)
+    monkeypatch.setattr(pipeline, "RETRY_DELAY", 0)
+    responses = [httpx.Response(401), httpx.Response(200, json=gemini_image_response())]
+    mock_http["handler"] = lambda _: responses.pop(0)
+    result, error = await pipeline.run_drawing(
+        DrawRequest(prompt="test"), [endpoint(type_="custom_" + name, key="shared") for name in ("a", "b")],
+        None, _logger(),
+    )
+    assert result and not error
+    first, second = key_manager.get_all_keys()
+    assert first["error_count"] == 1 and second["error_count"] == 0
+    assert first["last_used"] and second["last_used"]
+
+
+async def test_request_logs_only_include_metadata(mock_http, fake_keys, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    mock_http["handler"] = lambda _: httpx.Response(200, json=gemini_image_response())
+    private_text = "private drawing request"
+    image = b"private photo content" * 100
+    result, _ = await pipeline.run_drawing(
+        DrawRequest(prompt=private_text, images=[image], mime_types=["image/png"]),
+        [endpoint(key="example-secret")], None, _logger(), debug_mode=True,
+    )
+    assert result and "参考图 1 张" in caplog.text
+    assert "Payload" not in caplog.text and "example-secret" not in caplog.text
+    assert private_text not in caplog.text and base64.b64encode(image).decode()[:24] not in caplog.text
