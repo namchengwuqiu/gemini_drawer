@@ -1,11 +1,12 @@
-"""大香蕉短名称、重名编号与 /+、/多图+ 命令的实际解析行为。"""
+"""大香蕉短名称、重名编号与 /+、/多图+、/查看提示词 命令的实际解析行为。"""
 import json
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from gemini_drawer.commands import draw_commands
+from gemini_drawer.commands import admin_commands, draw_commands
 from gemini_drawer.commands.base_commands import BaseDrawCommand
 from gemini_drawer.core.managers import DataManager
 from gemini_drawer.plugin import CompatMessage
@@ -102,6 +103,74 @@ def test_disabled_banana_cannot_resolve_short_or_full_names(names):
 def test_legacy_string_entry_uses_last_path_component(names):
     banana(names, {"大香蕉/旧分类/举猫猫": "legacy"})
     assert names.get_prompt_matches("举猫猫") == {"举猫猫": "legacy"}
+
+
+def view_command(text, behavior=None):
+    command = admin_commands.ViewPromptCommand(
+        message=CompatMessage({"session_id": "stream-1", "user_id": "456", "processed_plain_text": text}),
+        plugin_config={"general": {"admins": ["456"]}, "behavior": behavior or {}},
+    )
+    command.ctx = SimpleNamespace(send=SimpleNamespace(forward=AsyncMock(), text=AsyncMock(return_value=True)))
+    return command
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("/查看提示词贴贴", "图一和图二的角色\n一起合影"),
+    ("/查看提示词 大香蕉/动漫 SFW/贴贴", "图一和图二的角色\n一起合影"),
+    ("/查看提示词举猫猫", "local"),
+    ("/查看提示词 举猫猫1", "remote"),
+])
+async def test_view_prompt_forwards_full_content_for_draw_names(names, monkeypatch, message, expected):
+    names.add_prompt("举猫猫", "local")
+    banana(names, {
+        "大香蕉/动漫 SFW/贴贴": {"content": "图一和图二的角色\n一起合影", "source_title": "贴贴"},
+        "大香蕉/A/举猫猫": {"content": "remote", "source_title": "举猫猫"},
+    })
+    monkeypatch.setattr(admin_commands, "data_manager", names)
+    command = view_command(message)
+
+    assert await command.execute() == (True, "查看成功", True)
+    command.ctx.send.text.assert_not_awaited()
+    command.ctx.send.forward.assert_awaited_once()
+    nodes, stream = command.ctx.send.forward.await_args.args
+    assert stream == "stream-1"
+    assert nodes[1]["segments"] == [{"type": "text", "content": expected}]
+
+
+async def test_view_prompt_lists_only_visible_numbered_choices(names, monkeypatch):
+    banana(names, {
+        "大香蕉/A/举猫猫": {"content": "first"},
+        "大香蕉/B/举猫猫": {"content": "hidden", "restricted": True},
+        "大香蕉/C/举猫猫": {"content": "third"},
+    })
+    monkeypatch.setattr(admin_commands, "data_manager", names)
+    command = view_command("/查看提示词举猫猫")
+
+    assert await command.execute() == (True, "提示词同名，请选择编号", True)
+    command.ctx.send.forward.assert_not_awaited()
+    notice = command.ctx.send.text.await_args.args[0]
+    assert "/查看提示词举猫猫1" in notice and "/查看提示词举猫猫3" in notice
+    assert "举猫猫2" not in notice
+
+
+@pytest.mark.parametrize("behavior,name,visible", [
+    ({"enable_banana_prompts": False, "show_restricted": True}, "举猫猫", False),
+    ({}, "大香蕉/A/举猫猫", False),
+    ({"show_restricted": True}, "举猫猫", True),
+])
+async def test_view_prompt_respects_banana_settings(names, monkeypatch, behavior, name, visible):
+    banana(names, {"大香蕉/A/举猫猫": {"content": "restricted", "restricted": True}})
+    monkeypatch.setattr(admin_commands, "data_manager", names)
+    command = view_command("/查看提示词" + name, behavior)
+
+    result = await command.execute()
+    if visible:
+        assert result == (True, "查看成功", True)
+        command.ctx.send.forward.assert_awaited_once()
+    else:
+        assert result == (True, "未找到提示词", True)
+        command.ctx.send.forward.assert_not_awaited()
+        assert "未找到提示词" in command.ctx.send.text.await_args.args[0]
 
 
 @pytest.mark.parametrize("message", ["/+举猫猫", "/+ 举猫猫", "/+大香蕉/动漫 SFW/举猫猫"])

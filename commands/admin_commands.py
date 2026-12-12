@@ -25,6 +25,7 @@ Gemini Drawer 管理员命令模块
 
 所有命令均继承自 BaseAdminCommand，自动进行管理员权限验证。
 """
+import asyncio
 import re
 from typing import Any, Tuple, Optional
 from pathlib import Path
@@ -261,7 +262,7 @@ class DeletePromptCommand(BaseAdminCommand):
 
 class ViewPromptCommand(BaseAdminCommand):
     command_name: str = "gemini_view_prompt"
-    command_description: str = "查看指定提示词的内容"
+    command_description: str = "查看本地预设或大香蕉词条的完整提示词"
     command_pattern: str = r"^/查看提示词"
 
     async def handle_admin_command(self) -> Tuple[bool, Optional[str], bool]:
@@ -270,16 +271,28 @@ class ViewPromptCommand(BaseAdminCommand):
             await self._send_text("❌ 请提供名称！")
             return True, "缺少参数", True
 
-        prompts = data_manager.get_prompts()
-        if name in prompts:
-            bot_name = PLUGIN_DISPLAY_NAME
-            nodes_to_send = [
-                ("1", bot_name, [(ReplyContentType.TEXT, f"📝 提示词: {name}")]),
-                ("1", bot_name, [(ReplyContentType.TEXT, prompts[name])])
-            ]
-            await self._send_forward_via_ctx(nodes_to_send)
-        else:
+        matches = await asyncio.to_thread(
+            data_manager.get_prompt_matches,
+            name,
+            include_banana=self.get_config("behavior.enable_banana_prompts", True),
+            show_restricted=self.get_config("behavior.show_restricted", False),
+        )
+        if not matches:
             await self._send_text(f"❌ 未找到提示词 `{name}`。")
+            return True, "未找到提示词", True
+
+        if len(matches) > 1:
+            choices = "\n".join(f"▪️ /查看提示词{alias}" for alias in list(matches)[:20])
+            more = f"\n还有 {len(matches) - 20} 条，请在绘图管理页查看。" if len(matches) > 20 else ""
+            await self._send_text(f"找到多个同名词条，请使用编号名称：\n{choices}{more}")
+            return True, "提示词同名，请选择编号", True
+
+        matched_name, content = next(iter(matches.items()))
+        nodes_to_send = [
+            ("1", PLUGIN_DISPLAY_NAME, [(ReplyContentType.TEXT, f"📝 提示词: {matched_name}")]),
+            ("1", PLUGIN_DISPLAY_NAME, [(ReplyContentType.TEXT, content)]),
+        ]
+        await self._send_forward_via_ctx(nodes_to_send)
         return True, "查看成功", True
 
 class ModifyPromptCommand(BaseAdminCommand):
