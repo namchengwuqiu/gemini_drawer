@@ -5,7 +5,8 @@ import json
 import math
 import random
 import time
-from copy import deepcopy
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import httpx
 from maibot_sdk import API, Command, HookHandler, MaiBotPlugin, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
@@ -15,7 +16,7 @@ from .config import GeminiDrawerConfig
 from .core.budget import DRAW_COMMAND_TIMEOUT_MS, VIDEO_COMMAND_TIMEOUT_MS, MediaDeliveryUncertain
 from .core.managers import data_manager, key_manager
 from .core.storage import initialize_storage, migrate_legacy_config
-from .core.autonomous import AutonomousQuota
+from .core.autonomous import AutonomousQuota, ordinary_chat, status_selfie_scene
 from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
 from .core.channel_test import ChannelTests
@@ -42,7 +43,7 @@ from .commands.admin_commands import (
     ChannelSetResponseFormatCommand, ChannelSetProtocolCommand,
     SyncBananaPromptsCommand, ToggleBananaRestrictedCommand, BananaPromptSearchCommand
 )
-from .commands.actions import ImageGenerateAction, SelfieGenerateAction, SelfieVideoAction
+from .commands.actions import ImageGenerateAction, SelfieGenerateAction, SelfieVideoAction, is_command_message
 
 
 # 组件 RPC 超时（DRAW_COMMAND_TIMEOUT_MS / VIDEO_COMMAND_TIMEOUT_MS）统一定义在
@@ -56,6 +57,7 @@ _MEDIA_COOLDOWN_MAX_ENTRIES = 2048
 # 回执丢失后的保护独立于可关闭的普通媒体冷却，覆盖后续 Planner 自动重试。
 _VIDEO_DELIVERY_GUARD_SECONDS = 600.0
 _SELF_IMAGE_TOOL = "gemini_identify_self"
+_REPLY_TTL = 180.0
 
 
 # ── Compatibility wrapper classes ──
@@ -286,7 +288,7 @@ def to_compat_message(message: Any) -> Any:
 class GeminiDrawerPlugin(MaiBotPlugin):
     config_model = GeminiDrawerConfig
 
-    _MEDIA_TOOLS = frozenset({"gemini_generate_image", "gemini_selfie", "gemini_selfie_video", "gemini_autonomous_draw"})
+    _MEDIA_TOOLS = frozenset({"gemini_generate_image", "gemini_selfie", "gemini_selfie_video"})
     _REPLY_GUARD_TEXT = (
         "媒体仍在生成或发送中。禁止声称图片/视频已经发送、已经拍好或让用户查收；"
         "只能说明正在准备并请对方稍等。只有在工具明确返回发送成功后，才可以使用完成时态。"
@@ -301,6 +303,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         # 常常还在处理同一条用户消息，于是又拍一张——pending 那时已经清零，拦不住。
         self._media_last_sent_at: dict[str, float] = {}
         self._autonomous_quota: Optional[AutonomousQuota] = None
+        self._chat_replies: dict[tuple[str, str], tuple[float, str]] = {}
+        self._status_photos: set[str] = set()
         self._video_delivery_uncertain_until: dict[str, float] = {}
         self._video_failure_until: dict[str, float] = {}
         self._video_guard_path: Optional[Path] = None
@@ -601,6 +605,12 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         self._autonomous_quota = AutonomousQuota(data_manager.data_dir / "autonomous_quota.json")
         if self._autonomous_quota.error:
             self.ctx.logger.error("[GeminiDrawer] 主动绘图记录读取失败，已暂停主动绘图")
+        elif self.config.autonomous.enabled:
+            cfg = self.config.autonomous
+            self.ctx.logger.info(
+                f"[GeminiDrawer] 聊天状态照配置：私聊 {cfg.private_probability:.1%}，群聊 {cfg.group_probability:.1%}，"
+                f"同会话间隔 {cfg.cooldown_seconds} 秒，每日每会话 {cfg.daily_limit} 次，全局 {cfg.global_daily_limit} 次"
+            )
 
         # 初始化自拍目录
         try:
@@ -761,6 +771,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
                 pass
         await self._cancel_background_tasks()
         await self._save_video_guards()
+        self._chat_replies.clear()
         self._media_pending.clear()
         self._media_last_sent_at.clear()
         self._video_delivery_uncertain_until.clear()
@@ -787,6 +798,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             return "无法确定目标会话，本次未提交。"
         if not self.config.plugin.enabled or not self.config.general.enable_gemini_drawer or not self.config.autonomous.enabled:
             return "自主绘图未开启。"
+        if not self.config.selfie.enable:
+            return "人设自拍未开启。"
         if self._autonomous_quota is None:
             return "主动绘图记录尚未初始化，本次未提交。"
         if self._media_is_pending(stream_id) or self._media_cooldown_remaining(stream_id) > 0:
@@ -794,60 +807,140 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         return self._autonomous_quota.blocked(stream_id, self.config.autonomous, time.time())
 
     @HookHandler(
-        "maisaka.planner.before_request",
-        name="gemini_drawer_autonomous_context",
-        description="在聊天和主动任务决策时提供自主绘图选项；额度不足时隐藏工具",
+        "maisaka.reply.before_post_process",
+        name="gemini_drawer_mark_chat_reply",
+        description="标记有回复对象的正常聊天，等待平台确认发送",
         mode=HookMode.BLOCKING,
         order=HookOrder.LATE,
         error_policy=ErrorPolicy.SKIP,
     )
-    async def autonomous_planner_context(self, **kwargs: Any) -> dict[str, Any]:
-        definitions = kwargs.get("tool_definitions")
-        if not isinstance(definitions, list):
+    async def mark_chat_reply(self, **kwargs: Any) -> dict[str, Any]:
+        sid = str(kwargs.get("session_id") or "").strip()
+        target = str(kwargs.get("reply_message_id") or "").strip()
+        reply = str(kwargs.get("response") or "").strip()
+        if not target or not reply or self._autonomous_blocked(sid) or not ordinary_chat(reply):
             return {"action": "continue"}
 
-        def is_autonomous(item):
-            if not isinstance(item, dict):
-                return False
-            function = item.get("function")
-            name = function.get("name") if isinstance(function, dict) else item.get("name")
-            return str(name or "").rsplit(".", 1)[-1] == "gemini_autonomous_draw"
-
-        if not any(is_autonomous(item) for item in definitions):
-            return {"action": "continue"}
-        sid = str(kwargs.get("session_id") or kwargs.get("stream_id") or "").strip()
-        if self._autonomous_blocked(sid):
-            kwargs["tool_definitions"] = [item for item in definitions if not is_autonomous(item)]
-            return {"action": "continue", "modified_kwargs": kwargs}
-
-        note = (
-            "【自主绘图】你可以把画图当成一种自主表达：结合当前人设、情绪、生活状态、记忆与话题，"
-            "自己判断是否值得用 gemini_autonomous_draw 分享一张图，不需要先征求对方是否想看。"
-            "画自己、自己的穿搭或生活场景时选择 mode=self，使用你的人设底图保持身份与画风"
-            "（只描述动作、表情、穿搭、构图与场景，不要编造外貌、发型或额外指定画风）；"
-            "画风景、动物、幻想、插画或其他灵感时选择 mode=free，自行构思具体画面。"
-            "普通聊天与已有的主动唤醒任务都可选择绘图，也可以只聊天或保持沉默。"
-            "不要每次都画，不要为同一张图的夸奖、同一话题或无人回应反复生成，不要自动重试失败任务。"
-            "用户明确要求绘图或自拍时使用原来的 gemini_generate_image / gemini_selfie 工具。"
-            "尊重当前会话的免打扰、休息、隐私与停止联系要求。每次最多一张；同轮不要调用 reply 或其他媒体工具，"
-            "只有工具明确返回发送成功后才可说已发出。"
-        )
-        if not self.config.selfie.enable:
-            note += "当前人设绘图未开启，只能选择 mode=free。"
-        items = kwargs.get("items")
-        if not isinstance(items, list):
-            return {"action": "continue"}
-        items = deepcopy(items)
-        for item in reversed(items):
-            if not isinstance(item, dict) or item.get("item_type") != "SystemMessageItem":
-                continue
-            parts = item.get("parts")
-            if not isinstance(parts, list):
-                continue
-            parts.append({"type": "text", "text": note})
-            kwargs["items"] = items
-            return {"action": "continue", "modified_kwargs": kwargs}
+        # 回复可能被拆成多段，也可能被后续插件取消。只保留短期、有限的回复标记。
+        now = time.monotonic()
+        while self._chat_replies:
+            oldest = next(iter(self._chat_replies))
+            if len(self._chat_replies) < 512 and now - self._chat_replies[oldest][0] < _REPLY_TTL:
+                break
+            self._chat_replies.pop(oldest)
+        self._chat_replies.pop((sid, target), None)
+        self._chat_replies[sid, target] = (now, reply[:400])
         return {"action": "continue"}
+
+    @HookHandler(
+        "send_service.after_send",
+        name="gemini_autonomous_draw",
+        description="普通聊天回复送达后按私聊或群聊概率分享一张当前状态照",
+        mode=HookMode.OBSERVE,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def handle_autonomous_draw(self, **kwargs: Any) -> None:
+        message = kwargs.get("message") or {}
+        sid = str(message.get("session_id") or "").strip()
+        # reply_to 即使不显示引用也指向原始来信，后续分段的可见引用则可能指向上一段。
+        target = str(message.get("reply_to") or kwargs.get("reply_message_id") or "").strip()
+        pending = self._chat_replies.pop((sid, target), None)
+        if not pending or not kwargs.get("sent") or time.monotonic() - pending[0] >= _REPLY_TTL:
+            return
+        segments = message.get("raw_message") or []
+        info = message.get("message_info") or {}
+        # TTS 会在发送前把整条正常回复替换为语音。只认带有两项转换标记的语音，
+        # 仍用拆分前的回复构图，不读取音频，也不让独立语音命令和混合附件触发。
+        extra = info.get("additional_config") or {}
+        is_tts = (
+            extra.get("tts_normal_reply") is True and extra.get("tts_proactive_voice") is True
+            and len(segments) == 1 and segments[0].get("type") == "voice"
+        )
+        if not is_tts:
+            if any(s.get("type") not in {"text", "reply", "at"} for s in segments):
+                return
+            if not any(s.get("type") == "text" and str(s.get("data") or "").strip() for s in segments):
+                return
+        if self._autonomous_blocked(sid):
+            return
+
+        group_id = str((info.get("group_info") or {}).get("group_id") or "")
+        bot_id = str((info.get("user_info") or {}).get("user_id") or message.get("account_id") or "")
+        cfg = self.config.autonomous
+        probability = cfg.group_probability if group_id else cfg.private_probability
+        if probability <= 0:
+            return
+        hit = random.random() < probability
+        self._get_logger().info(
+            "[GeminiDrawer] 状态照抽签 %s%s回复，概率 %.1f%%，%s",
+            "群聊" if group_id else "私聊", "语音" if is_tts else "文字",
+            probability * 100, "命中" if hit else "未命中",
+        )
+        if not hit:
+            return
+        # 在 Hook 返回后才查原消息和绘图，避免慢渠道拖住正常对话。
+        self.track_background_task(self._share_status_photo(sid, target, group_id, bot_id, pending[1]))
+
+    async def _share_status_photo(self, sid: str, target: str, group_id: str, bot_id: str, reply: str) -> None:
+        # 出站消息的 user_info 是机器人。使用本会话内的原始来信核对发言人和群号。
+        try:
+            async with asyncio.timeout(5):
+                raw = await self.ctx.message.get_by_id(target, stream_id=sid, include_binary_data=False)
+        except Exception as exc:
+            self._get_logger().warning("[GeminiDrawer] 状态照无法核对原消息，已跳过: %s", type(exc).__name__)
+            return
+        if not isinstance(raw, dict) or raw.get("success") is False:
+            self._get_logger().warning("[GeminiDrawer] 未查到本会话的原消息，已跳过状态照")
+            return
+        if raw.get("is_command") or raw.get("is_notify"):
+            return
+        source = to_compat_message(raw)
+        group = source.message_info.group_info
+        user_id = str(source.user_id or "").strip()
+        if source.session_id != sid or source.message_id != target:
+            return
+        if (group.group_id if group else "") != group_id or not user_id or user_id == bot_id:
+            return
+        if not ordinary_chat(source.raw_message) or is_command_message(source):
+            return
+
+        config = self.get_plugin_config_data()
+
+        def get_config(key: str, default: Any = None) -> Any:
+            section, field = key.split(".", 1)
+            return config.get(section, {}).get(field, default)
+
+        if not evaluate_access(get_config, group_id=group_id, user_id=user_id).allowed:
+            return
+        reference = Path(__file__).parent / "assets" / self.config.selfie.reference_image_path
+        if not await asyncio.to_thread(reference.is_file):
+            self._get_logger().warning("[GeminiDrawer] 缺少人设底图，已跳过状态照")
+            return
+        # 查询期间可能有其他媒体开始生成或配置改变，提交前再次检查。
+        quota = self._autonomous_quota
+        cfg = self.config.autonomous
+        if quota is None or self._autonomous_blocked(sid):
+            return
+        if (cfg.group_probability if group_id else cfg.private_probability) <= 0:
+            return
+        now = time.time()
+        reason = await quota.reserve(sid, cfg, now)
+        if reason:
+            self._get_logger().warning("[GeminiDrawer] 状态照未提交: %s", reason)
+            return
+        scene = status_selfie_scene(reply, datetime.fromtimestamp(now, ZoneInfo(cfg.timezone)))
+        self._get_logger().info("[GeminiDrawer] %s触发聊天状态照", "群聊" if group_id else "私聊")
+        self._status_photos.add(sid)
+        try:
+            result = await self._run_media_tool(
+                "gemini_autonomous_draw", SelfieGenerateAction, sid, "selfie",
+                {"requested_action": scene, "autonomous_reply": reply, "single_image_only": True},
+                user_id=user_id, group_id=group_id,
+            )
+            if not result.get("success"):
+                self._get_logger().warning("[GeminiDrawer] 状态照未确认送达，请查看绘图记录")
+        finally:
+            self._status_photos.discard(sid)
 
     @HookHandler(
         "maisaka.planner.after_response",
@@ -919,7 +1012,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         # 保留它是为了在上面那个 Hook 失效时仍有约束，不要因为"没见它生效"就删掉。
         try:
             stream_id = str(kwargs.get("session_id") or kwargs.get("stream_id") or "").strip()
-            if not self._media_is_pending(stream_id):
+            # 状态照在普通回复之后静默生成，下一轮聊天无需告知用户正在准备图片。
+            if stream_id in self._status_photos or not self._media_is_pending(stream_id):
                 return {"action": "continue"}
 
             existing = str(kwargs.get("extra_prompt") or "").strip()
@@ -1263,75 +1357,6 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         return await self._run_command(BananaPromptSearchCommand, stream_id, message, kwargs.get("matched_groups"))
 
     # ── AI Tools ──
-
-    @Tool(
-        "gemini_autonomous_draw",
-        description=(
-            "自主决定画一张图并发送到当前会话。适用于你想表达情绪、分享生活画面或创作灵感，"
-            "无需用户明确要求，也无需先询问。mode=self 用已配置的人设底图画自己（保持身份与画风）；"
-            "mode=free 完全根据 prompt 创作，不使用聊天图片。prompt 由你完整构思。"
-            "不要把普通聊天变成频繁发图；同一话题、收到夸奖或无人回应时不要重复生成。"
-            "有独立的每日额度和冷却，失败也计次，拒绝或失败后继续聊天或沉默，禁止自动重试或改用其他工具绕过。"
-            "用户明确要求绘图时使用原有绘图/自拍工具。一次最多一张；同轮不要调用 reply 或其他媒体工具，"
-            "必须等本工具成功返回后才能说图片已经发送。"
-        ),
-        parameters={
-            "prompt": {
-                "type": "string",
-                "description": (
-                    "自主构思的完整画面：动作、表情、服装、构图、场景与氛围；"
-                    "mode=self 时外貌与画风由人设底图决定，不要改写发色发型、五官或指定与底图冲突的画风；"
-                    "mode=free 时可自由指定主体与风格"
-                ),
-                "required": True,
-            },
-            "mode": {"type": "string", "enum": ["self", "free"], "description": "self 使用自身人设底图；free 自由创作", "required": True},
-        },
-        timeout_ms=DRAW_COMMAND_TIMEOUT_MS,
-    )
-    async def handle_autonomous_draw(self, prompt: str = "", mode: str = "", stream_id: str = "", **kwargs: Any) -> dict[str, Any]:
-        sid = str(stream_id or kwargs.get("chat_id") or "").strip()
-
-        def reject(reason):
-            return {"name": "gemini_autonomous_draw", "success": False, "content": reason + " 本次没有发送图片；不要自动重试或换工具绕过，请自然聊天或保持沉默。", "error": reason, "retryable": False}
-
-        if mode not in {"self", "free"} or not isinstance(prompt, str) or not prompt.strip():
-            return reject("需要有效的 mode（self/free）和完整的画面描述。")
-        reason = self._autonomous_blocked(sid)
-        if reason:
-            return reject(reason)
-        config_data = self.get_plugin_config_data()
-
-        def get_config(key, default=None):
-            section, field = key.split(".", 1)
-            return config_data.get(section, {}).get(field, default)
-
-        decision = evaluate_access(get_config, group_id=kwargs.get("group_id"), user_id=kwargs.get("user_id"))
-        if not decision.allowed:
-            return reject(decision.reason)
-        if self.config.behavior.admin_only_mode and not kwargs.get("user_id"):
-            return reject("管理员模式下无法确认用户身份。")
-        if mode == "self":
-            if not self.config.selfie.enable:
-                return reject("人设绘图未开启。")
-            reference = Path(__file__).parent / "assets" / self.config.selfie.reference_image_path
-            if not reference.is_file():
-                return reject("未找到人设底图。")
-        reason = await self._autonomous_quota.reserve(sid, self.config.autonomous, time.time())
-        if reason:
-            return reject(reason)
-        action_cls = SelfieGenerateAction if mode == "self" else ImageGenerateAction
-        action_data = {"requested_action": prompt.strip()} if mode == "self" else {"prompt": prompt.strip(), "use_source_image": False}
-        action_data["single_image_only"] = True
-        try:
-            result = await self._run_media_tool("gemini_autonomous_draw", action_cls, sid, "selfie" if mode == "self" else "image", action_data, **kwargs)
-        except Exception as exc:
-            self._get_logger().error("[GeminiDrawer] 主动绘图执行异常: %s", type(exc).__name__)
-            return {"name": "gemini_autonomous_draw", "success": False, "content": "本次主动绘图未确认发送成功，请勿声称已经发出。不要自动重试或改用其他工具，请自然聊天或保持沉默。", "error": "主动绘图执行异常", "retryable": False}
-        result["retryable"] = False
-        if not result.get("success"):
-            result["content"] = str(result.get("content") or "") + " 主动绘图本次已结束，禁止自动重试或改用其他绘图工具；请自然聊天或保持沉默。"
-        return result
 
     @Tool(
         "gemini_generate_image",

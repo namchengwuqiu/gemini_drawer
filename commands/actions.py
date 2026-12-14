@@ -14,6 +14,7 @@ from ..config import (
     DEFAULT_SELFIE_VIDEO_POLISH_TEMPLATE,
     LEGACY_SELFIE_BASE_PROMPT,
 )
+from ..core.autonomous import status_polish_request
 from ..core.budget import (
     DRAW_COMMAND_TIMEOUT_MS,
     HOST_RETURN_MARGIN_SECONDS,
@@ -94,6 +95,9 @@ class _DrawActionMixin:
 
     async def _send_text(self, text: str) -> bool:
         """统一走 ctx.send.text，避免混用已弃用的 BaseAction.send_text()。"""
+        # 聊天状态照只分享成功生成的图片，不向聊天发送等待或报错消息。
+        if self.action_data.get("autonomous_reply"):
+            return False
         message = str(text or "").strip()
         stream_id = self._target_stream_id()
         if not message or not stream_id or not getattr(self, "ctx", None):
@@ -169,9 +173,8 @@ class _DrawActionMixin:
         """把 pipeline 返回的图片数据发出去，返回成功发送的张数。"""
         proxy = self._proxy()
         sent_count = 0
-        for raw in img_data:
-            if self.action_data.get("single_image_only") and sent_count:
-                break
+        # 即使第一张回执丢失也不再尝试投递下一张。
+        for raw in (img_data[:1] if self.action_data.get("single_image_only") else img_data):
             if budget is not None and not budget.can_start(minimum=5.0):
                 logger.warning("时间预算耗尽，剩余图片不再发送")
                 break
@@ -401,6 +404,10 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
             if free_improvise
             else self._extract_scene_request(original_prompt, identity_prompt)
         )
+        # 回复只参与润色，关闭润色或润色失败时沿用不含聊天原文的原始画面。
+        reply = getattr(self, "action_data", {}).get("autonomous_reply")
+        if reply:
+            scene_request = status_polish_request(scene_request, reply)
         temperature = self.free_improvise_temperature if free_improvise else self.polish_temperature
 
         for attempt in range(1, 4):
@@ -438,6 +445,9 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
 
                     response = result.get("response")
                     if result.get("success") and isinstance(response, str) and response.strip():
+                        # 润色器偶尔原样复述输入，此时沿用本地画面，避免把整句对话传到绘图渠道。
+                        if reply and len(reply) >= 10 and reply in response:
+                            return original_prompt
                         final_prompt = self._assemble_polished_prompt(response, identity_prompt)
                         logger.debug(f"润色完成，共 {len(final_prompt)} 字符")
                         return final_prompt

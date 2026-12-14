@@ -67,8 +67,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     name: str = Field(default="gemini_drawer", description="插件名称",
                       json_schema_extra=ui("插件名称", disabled=True))
-    version: str = Field(default="1.17.1", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
-    config_version: str = Field(default="1.17.1", description="配置版本",
+    version: str = Field(default="1.18.1", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
+    config_version: str = Field(default="1.18.1", description="配置版本",
                                 json_schema_extra=ui("配置版本", disabled=True))
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra=ui("启用插件"))
 
@@ -388,14 +388,25 @@ class WaitNoticeConfig(PluginConfigBase):
 
 
 class AutonomousConfig(PluginConfigBase):
-    __ui_label__ = "自主绘图"
+    __ui_label__ = "聊天状态照"
     __ui_icon__ = "image"
     __ui_order__ = 7
 
-    enabled: bool = Field(default=False, description="允许麦麦自主决定绘图", json_schema_extra=ui("启用自主绘图"))
-    daily_limit: int = Field(default=2, ge=0, le=100, description="每会话每日主动绘图提交上限（失败也计次）", json_schema_extra=ui("每会话每日次数"))
-    global_daily_limit: int = Field(default=8, ge=0, le=1000, description="所有会话每日主动绘图提交总上限", json_schema_extra=ui("每日总次数"))
-    cooldown_seconds: int = Field(default=3600, ge=90, le=86400, description="同会话两次主动绘图提交的最短间隔秒数", json_schema_extra=ui("主动绘图间隔（秒）"))
+    enabled: bool = Field(
+        default=False, description="正常聊天回复送达后按概率分享一张人设自拍",
+        json_schema_extra=ui("启用聊天状态照", "需要同时开启自拍并配置人设底图。"),
+    )
+    private_probability: float = Field(
+        default=0.15, ge=0, le=1, description="每轮私聊回复后触发状态照的概率",
+        json_schema_extra=ui("私聊触发概率", "0 到 1，0.15 表示 15%，0 表示关闭私聊触发。", step=0.01),
+    )
+    group_probability: float = Field(
+        default=0.02, ge=0, le=1, description="每轮群聊回复后触发状态照的概率",
+        json_schema_extra=ui("群聊触发概率", "0 到 1，0.02 表示 2%，0 表示关闭群聊触发。", step=0.01),
+    )
+    daily_limit: int = Field(default=2, ge=0, le=100, description="每会话每日状态照提交上限（失败也计次）", json_schema_extra=ui("每会话每日次数"))
+    global_daily_limit: int = Field(default=8, ge=0, le=1000, description="所有会话每日状态照提交总上限", json_schema_extra=ui("每日总次数"))
+    cooldown_seconds: int = Field(default=3600, ge=90, le=86400, description="同会话两次状态照提交的最短间隔秒数", json_schema_extra=ui("状态照间隔（秒）"))
     timezone: str = Field(default="Asia/Shanghai", description="每日额度重置时区", json_schema_extra=ui("额度时区"))
 
     @field_validator("timezone")

@@ -170,9 +170,9 @@ async def test_action_entry_records_generation_and_delivery(runtime, kind):
     elif kind == "natural":
         await runtime.plugin.handle_generate_image(prompt="一只猫", stream_id="stream-1", user_id="user-1", group_id="group-1")
     else:
-        from gemini_drawer.commands.actions import ImageGenerateAction
-        await runtime.plugin._run_media_tool("gemini_autonomous_draw", ImageGenerateAction, "stream-1", "image",
-            {"prompt": "主动绘图", "single_image_only": True, "use_source_image": False},
+        from gemini_drawer.commands.actions import SelfieGenerateAction
+        await runtime.plugin._run_media_tool("gemini_autonomous_draw", SelfieGenerateAction, "stream-1", "selfie",
+            {"requested_action": "午后看书", "single_image_only": True, "autonomous_reply": "我在看书"},
             user_id="user-1", group_id="group-1")
     record = detail()
     assert record["source"] == {"selfie": "gemini_selfie", "natural": "gemini_generate_image", "autonomous": "gemini_autonomous_draw"}[kind]
