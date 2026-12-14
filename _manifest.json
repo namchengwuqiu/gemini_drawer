@@ -17,7 +17,7 @@
   },
   "host_application": {
     "min_version": "1.4.4",
-    "max_version": "1.4.5"
+    "max_version": "1.4.11"
   },
   "sdk": {
     "min_version": "2.23.0",

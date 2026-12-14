@@ -4,7 +4,7 @@
 
 基于 Google Gemini 及多种兼容后端的 MaiBot 图片与视频生成插件，支持指令绘图、自然语言交互、人设自拍、聊天状态照、图生/文生视频以及 WebUI 可视化管理。
 
-- **适用版本**：MaiBot `1.4.4–1.4.5`（需包含“配置先迁移、后重建”修复）、SDK `2.23.0` 及以上、Python `3.11+`
+- **适用版本**：MaiBot `1.4.4–1.4.11`（需包含“配置先迁移、后重建”修复）、SDK `2.23.0` 及以上、Python `3.11+`
 - **更新日志**：查看 [CHANGELOG.md](https://github.com/namchengwuqiu/gemini_drawer/blob/main/CHANGELOG.md)
 
 ## 目录
