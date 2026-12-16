@@ -22,7 +22,8 @@ from .core.webui import DrawerWebUI
 from .core.channel_test import ChannelTests
 from .core.history import history_store
 from .core.image_source import resolve_message_image_at
-from .core.persona_match import VERDICT_TEXT, match_bot_persona
+from .core.persona_match import VERDICT_TEXT, PersonaMatcher, read_reference
+from .core.persona_hint import SELF_IMAGE_TOOL as _SELF_IMAGE_TOOL, AppearanceMemory, build_hint, find_candidate
 from .utils import configure_policy
 from .utils.version import get_plugin_version
 from .utils.config_file import _atomic_write_text
@@ -56,7 +57,6 @@ _COMMAND_HINT = "、".join(DRAW_COMMAND_PREFIXES)
 _MEDIA_COOLDOWN_MAX_ENTRIES = 2048
 # 回执丢失后的保护独立于可关闭的普通媒体冷却，覆盖后续 Planner 自动重试。
 _VIDEO_DELIVERY_GUARD_SECONDS = 600.0
-_SELF_IMAGE_TOOL = "gemini_identify_self"
 _REPLY_TTL = 180.0
 
 
@@ -303,6 +303,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         # 常常还在处理同一条用户消息，于是又拍一张——pending 那时已经清零，拦不住。
         self._media_last_sent_at: dict[str, float] = {}
         self._autonomous_quota: Optional[AutonomousQuota] = None
+        self._persona_matcher = PersonaMatcher()
+        self._appearance = AppearanceMemory()
+        self._bot_names: tuple[str, ...] = ()
+        self._hinted: dict[str, str] = {}
         self._chat_replies: dict[tuple[str, str], tuple[float, str]] = {}
         self._status_photos: set[str] = set()
         self._video_delivery_uncertain_until: dict[str, float] = {}
@@ -623,6 +627,9 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         except Exception as e:
             self.ctx.logger.warning(f"[GeminiDrawer] Failed to initialize selfie directory: {e}")
 
+        if self._persona_enabled():
+            self.track_background_task(self._prepare_appearance())
+
         if self.config.behavior.banana_sync_on_load:
             self.ctx.logger.info("[GeminiDrawer] 正在从大香蕉云端同步扩展词库...")
             success, msg = await self.sync_banana_website_prompts()
@@ -782,6 +789,95 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         self.ctx.logger.info("Gemini Drawer 配置热更新: scope=%s version=%s", scope, version)
         # 热更新后重新应用下载地址策略（P1-7）
         self._apply_download_policy()
+
+        if self._persona_enabled():
+            self.track_background_task(self._prepare_appearance())
+
+    def _persona_enabled(self) -> bool:
+        return self.config.plugin.enabled and self.config.general.enable_gemini_drawer and self.config.selfie.enable
+
+    def _reference_path(self) -> Path:
+        return Path(__file__).parent / "assets" / self.config.selfie.reference_image_path
+
+    async def _prepare_appearance(self) -> None:
+        nickname = await self.ctx.config.get("bot.nickname", "")
+        aliases = await self.ctx.config.get("bot.alias_names", [])
+        self._bot_names = tuple(name for name in (nickname, *aliases) if name)
+        try:
+            digest, data = await asyncio.to_thread(read_reference, self._reference_path())
+        except (OSError, ValueError) as exc:
+            self._get_logger().warning("[GeminiDrawer] 人设底图读取失败：%s", type(exc).__name__)
+            return
+        await self._appearance.refresh(
+            digest, data, data_manager.data_dir / "persona_traits.json", self.ctx.llm, self._get_logger()
+        )
+
+    def _can_identify(self, group_id: Any, user_id: Any) -> bool:
+        config = self.get_plugin_config_data()
+
+        def get_config(key: str, default: Any = None) -> Any:
+            section, field = key.split(".", 1)
+            return config.get(section, {}).get(field, default)
+
+        return (not self.config.behavior.admin_only_mode or bool(user_id)) and evaluate_access(
+            get_config, group_id=group_id, user_id=user_id
+        ).allowed
+
+    @HookHandler(
+        "maisaka.planner.before_request",
+        name="gemini_drawer_identify_hint",
+        description="新图或引用图片涉及自身形象时，提示 Planner 按需比对",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.LATE,
+        error_policy=ErrorPolicy.SKIP,
+    )
+    async def hint_identify_self(self, **kwargs: Any) -> dict[str, Any]:
+        skip = {"action": "continue"}
+        items = kwargs.get("items")
+        sid = str(kwargs.get("session_id") or "")
+        if not self._persona_enabled() or not sid or not isinstance(items, list):
+            return skip
+        tools = {t["function"]["name"] for t in kwargs.get("tool_definitions", []) if "function" in t}
+        deferred = _SELF_IMAGE_TOOL not in tools
+        if deferred and not ("tool_search" in tools and any(
+            _SELF_IMAGE_TOOL in part.get("text", "")
+            for item in items if item.get("item_type") == "SystemMessageItem" for part in item["parts"]
+        )):
+            return skip
+        candidate = find_candidate(items, sid, self._bot_names)
+        if not candidate or self._hinted.get(sid) == candidate.anchor:
+            return skip
+        # Planner 的消息头没有群号和 QQ，受限会话只读取提问消息的元数据。
+        if self.config.general.blacklist_groups or self.config.behavior.admin_only_mode:
+            async with asyncio.timeout(1):
+                raw = await self.ctx.message.get_by_id(candidate.anchor, stream_id=sid, include_binary_data=False)
+            if not raw or raw.get("session_id") != sid:
+                return skip
+            info = raw.get("message_info") or {}
+            if not self._can_identify(
+                (info.get("group_info") or {}).get("group_id"), (info.get("user_info") or {}).get("user_id")
+            ):
+                return skip
+        try:
+            digest, data = await asyncio.to_thread(read_reference, self._reference_path())
+        except (OSError, ValueError):
+            return skip
+        features = self._appearance.text if digest == self._appearance.digest else ""
+        if not features:
+            self.track_background_task(self._appearance.refresh(
+                digest, data, data_manager.data_dir / "persona_traits.json", self.ctx.llm, self._get_logger()
+            ))
+        # 加到本轮末尾的规划指令，不改变长期系统提示或历史消息。
+        tail = items[-1]
+        if tail.get("item_type") != "UserMessageItem":
+            return skip
+        hint = build_hint(candidate, features, deferred)
+        kwargs["items"] = [*items[:-1], {**tail, "parts": [*tail["parts"], {"type": "text", "text": hint}]}]
+        self._hinted.pop(sid, None)
+        self._hinted[sid] = candidate.anchor
+        if len(self._hinted) > 1024:
+            self._hinted.pop(next(iter(self._hinted)))
+        return {"action": "continue", "modified_kwargs": kwargs}
 
     @staticmethod
     def _item_tool_name(item: Any) -> str:
@@ -1432,9 +1528,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @Tool(
         _SELF_IMAGE_TOOL,
         description=(
-            "用户明确询问聊天图片里是不是你、有没有你的人设形象时，用人设底图对比。"
-            "适用于附图或引用图片问‘这是你吗’‘这画的是你吗’。"
-            "本轮先调用本工具，下一轮拿到结果再自然回复；结果不确定时如实表达。"
+            "比对聊天图片和人设底图，辨认自己。附图或引用图问‘这是你吗’‘像不像你’，"
+            "或点名、调侃、晒同人图暗示图中是你时，先调用再认领或否认。"
+            "即使只是发图，人物与你明显相似时也可主动确认。无关图片、单纯求自拍或绘图跳过。"
+            "等结果返回后自行决定是否回复，不确定就别断言。"
         ),
         parameters={
             "message_id": {
@@ -1464,18 +1561,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         if not self.config.plugin.enabled or not self.config.selfie.enable:
             return unavailable("当前没有开启人设自拍。")
 
-        config = self.get_plugin_config_data()
-
-        def get_config(key: str, default: Any = None) -> Any:
-            section, field = key.split(".", 1)
-            return config.get(section, {}).get(field, default)
-
-        group_id, user_id = kwargs.get("group_id"), kwargs.get("user_id")
-        access = evaluate_access(get_config, group_id=group_id, user_id=user_id)
-        if not access.allowed or (self.config.behavior.admin_only_mode and not user_id):
+        if not self._can_identify(kwargs.get("group_id"), kwargs.get("user_id")):
             return unavailable("当前会话无法使用自拍识图。")
 
-        reference = Path(__file__).parent / "assets" / self.config.selfie.reference_image_path
+        reference = self._reference_path()
         proxy = self.config.proxy.proxy_url if self.config.proxy.enable else None
         try:
             async with asyncio.timeout(20):
@@ -1486,7 +1575,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
                 candidate = await resolve_message_image_at(message, image_index, proxy, self.ctx.logger, self.ctx)
                 if candidate is None:
                     return unavailable("没有取到要辨认的那张图片，请重新附图。")
-                verdict = await match_bot_persona(reference, candidate, self.config.selfie.decision_model, proxy)
+                verdict, cached = await self._persona_matcher.match(
+                    reference, candidate, self.config.selfie.decision_model, proxy
+                )
+                self.ctx.logger.info("[GeminiDrawer] 自拍识图 %s，判定：%s", "命中缓存" if cached else "完成", verdict)
         except FileNotFoundError:
             return unavailable("没有找到人设底图，暂时无法比对。")
         except Exception as exc:

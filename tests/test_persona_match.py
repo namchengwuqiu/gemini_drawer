@@ -13,14 +13,16 @@ from gemini_drawer.plugin import GeminiDrawerPlugin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("quoted, index", [(False, 1), (True, 1), (False, 0)])
-async def test_identify_self_loads_requested_image(monkeypatch, quoted, index):
+async def test_identify_self_loads_requested_image(monkeypatch, tmp_path, quoted, index):
     image_data = b"test image bytes " * 32
     image = {"type": "image", "binary_data_base64": base64.b64encode(image_data).decode()}
     picture = {"message_id": "pic", "session_id": "stream", "raw_message": [{"type": "image"}, image]}
     question = {"message_id": "ask", "session_id": "stream", "reply_to": "pic", "raw_message": []}
     get_message = AsyncMock(side_effect=[question, picture] if quoted else [picture])
     identify = AsyncMock(return_value="uncertain")
-    monkeypatch.setattr("gemini_drawer.plugin.match_bot_persona", identify)
+    (tmp_path / "base.jpg").write_bytes(b"reference")
+    monkeypatch.setattr(GeminiDrawerPlugin, "_reference_path", lambda self: tmp_path / "base.jpg")
+    monkeypatch.setattr("gemini_drawer.core.persona_match._request_verdict", identify)
 
     plugin = GeminiDrawerPlugin()
     plugin.set_plugin_config({

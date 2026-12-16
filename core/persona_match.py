@@ -2,9 +2,12 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import re
+from collections import OrderedDict
 from pathlib import Path
+from weakref import WeakValueDictionary
 from typing import Any
 
 import httpx
@@ -43,14 +46,21 @@ def _image_block(data: bytes) -> dict[str, str]:
     }
 
 
-def _build_input(reference_path: Path, candidate: bytes) -> list[dict[str, str]]:
-    with reference_path.open("rb") as reference:
-        return [
-            {"type": "text", "text": "图 A：Bot 的人设参考图。"},
-            _image_block(reference.read(MAX_IMAGE_BYTES + 1)),
-            {"type": "text", "text": "图 B：用户提供的待判断图片。"},
-            _image_block(candidate),
-        ]
+def read_reference(path: Path) -> tuple[str, bytes]:
+    with path.open("rb") as source:
+        data = source.read(MAX_IMAGE_BYTES + 1)
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("人设底图为空或过大。")
+    return hashlib.sha256(data).hexdigest(), data
+
+
+def _build_input(reference: bytes, candidate: bytes) -> list[dict[str, str]]:
+    return [
+        {"type": "text", "text": "图 A：Bot 的人设参考图。"},
+        _image_block(reference),
+        {"type": "text", "text": "图 B：用户提供的待判断图片。"},
+        _image_block(candidate),
+    ]
 
 
 def _verdict(answer: dict[str, Any]) -> str:
@@ -64,7 +74,7 @@ def _verdict(answer: dict[str, Any]) -> str:
     return choice
 
 
-async def match_bot_persona(reference_path: Path, candidate: bytes, model_name: str, proxy: str | None) -> str:
+async def _request_verdict(reference: bytes, candidate: bytes, model_name: str, proxy: str | None) -> str:
     model, provider = await asyncio.to_thread(get_decision_route, model_name)
     base_url = provider["base_url"].strip().rstrip("/")
     base_url = re.sub(r"/v1(?:beta|alpha)?$", "", base_url)
@@ -75,7 +85,7 @@ async def match_bot_persona(reference_path: Path, candidate: bytes, model_name: 
         headers[provider["auth_header_name"]] = f"{prefix} {api_key}" if prefix else api_key
     else:
         headers["x-goog-api-key"] = api_key
-    inputs = await asyncio.to_thread(_build_input, reference_path, candidate)
+    inputs = await asyncio.to_thread(_build_input, reference, candidate)
     async with httpx.AsyncClient(proxy=proxy, timeout=12) as client:
         response = await client.post(
             f"{base_url}/v1beta/decisions",
@@ -103,3 +113,25 @@ async def match_bot_persona(reference_path: Path, candidate: bytes, model_name: 
         )
         response.raise_for_status()
         return _verdict(response.json()["answers"][DECISION_QUESTION])
+
+
+class PersonaMatcher:
+    """只缓存判定，不保存聊天图片。相同输入并发时仅请求一次。"""
+
+    def __init__(self) -> None:
+        self._results: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+        self._locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
+
+    async def match(self, path: Path, candidate: bytes, model: str, proxy: str | None) -> tuple[str, bool]:
+        digest, reference = await asyncio.to_thread(read_reference, path)
+        image_hash = await asyncio.to_thread(hashlib.sha256, candidate)
+        key = (digest, image_hash.hexdigest(), model)
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if key in self._results:
+                self._results.move_to_end(key)
+                return self._results[key], True
+            verdict = await _request_verdict(reference, candidate, model, proxy)
+            self._results[key] = verdict
+            if len(self._results) > 512:
+                self._results.popitem(last=False)
+            return verdict, False
