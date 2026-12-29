@@ -14,7 +14,10 @@ from pydantic import ValidationError
 
 from gemini_drawer.commands.actions import SelfieGenerateAction
 from gemini_drawer.config import AutonomousConfig
-from gemini_drawer.core.autonomous import AutonomousQuota, status_selfie_scene
+from gemini_drawer.core.autonomous import (
+    AutonomousQuota, polished_status_scene, recent_visual_details, status_aspect_ratio,
+    status_polish_request, status_selfie_scene,
+)
 from gemini_drawer.plugin import GeminiDrawerPlugin
 from test_selfie_failover import REFERENCE_B64, configure, success_response
 from test_selfie_failover import runtime  # noqa: F401
@@ -284,6 +287,95 @@ def test_time_based_scene_only_contains_visual_cues():
     assert "夏季夜晚" in status_selfie_scene("嗯", datetime(2026, 7, 1, 21))
 
 
+@pytest.mark.parametrize("reply", ["嗯", "我好困", "我在看书", "哈哈，我还在窗边给薄荷浇水呢"])
+def test_repeated_chat_varies_shots_and_moments(reply):
+    recent = ("画面要求：冬日。单人近景手持自拍，微微侧头", "手持近景自拍")
+    for _ in range(30):
+        scene = status_selfie_scene(reply, datetime(2026, 12, 29, 10), recent)
+        shot, _, moment = scene.partition("。")
+        name = shot.split("，")[0]
+        ratio = status_aspect_ratio(scene)
+        assert ratio in ("3:4", "9:16", "4:3", "16:9") and ratio != status_aspect_ratio(recent[0])
+        if name in ("手持近景", "对镜自拍"):
+            assert ratio in ("3:4", "9:16")
+        if name == "环境半身":
+            assert ratio in ("4:3", "16:9")
+        assert all(name not in p for p in recent[:2])
+        assert moment not in recent[0]
+        assert "微微侧头" not in scene and "背景虚化" not in scene
+        if reply == "我好困":
+            assert "倦意" in scene and name != "第一视角"
+        if reply == "我在看书":
+            assert "摊开的书" in scene and name not in {"对镜自拍", "手持近景"}
+        if reply == REPLY:
+            assert "环境：窗边" in scene
+            assert "浇水" in scene and "笑弯" in scene and name in {"环境半身", "定时拍摄", "斜角取景"}
+        recent = (scene, *recent[:7])
+
+
+def test_activity_settings_rotate_but_explicit_locations_take_priority():
+    now = datetime(2026, 12, 29, 10)
+    recent = ("窗边",)
+    for _ in range(12):
+        scene = status_selfie_scene("我在看书", now, recent)
+        setting = scene.split("环境：")[1].split("。")[0]
+        assert any(key in setting for key in ("沙发", "书架", "地毯", "书桌"))
+        assert "窗户留在画外" in setting
+        assert all(setting not in p for p in recent[:3])
+        assert polished_status_scene(scene, "我在看书", "窗光洒在桌上") == scene
+        assert polished_status_scene(scene, "我在看书", "画面比例1:1") == scene
+        recent = (scene, *recent[:7])
+    scene = status_selfie_scene("我正坐在沙发上看书", now, ("沙发",))
+    assert "沙发" in scene and "摊开的书" in scene
+    scene = status_selfie_scene("我在窗边看书", now, ("窗边",))
+    assert "窗户留在画外" not in scene
+    assert "窗光" in polished_status_scene(scene, "我在窗边看书", "窗光洒在书上")
+    assert "公园" not in status_selfie_scene("你在公园吗？明天我在公园等你", now)
+
+
+def test_context_appropriate_shots_and_private_history(monkeypatch):
+    def prefer_detail(names, weights):
+        assert "对镜自拍" not in names
+        return ["第一视角" if "第一视角" in names else names[0]]
+
+    monkeypatch.setattr("gemini_drawer.core.autonomous.random.choices", prefer_detail)
+    now = datetime(2026, 12, 29, 10)
+    scene = status_selfie_scene("我在喝茶", now)
+    assert scene.startswith("第一视角") and "不露脸" in scene and "杯" in scene
+    assert polished_status_scene(scene, "我在喝茶", "看向镜头自拍") == scene
+    assert polished_status_scene(scene, "我在喝茶", "手持近景自拍") == scene
+    assert "杯子" in polished_status_scene(scene, "我在喝茶", "杯子投下斜影")
+    assert "餐桌" not in status_selfie_scene("我在地铁上，你在吃饭吗", now)
+    avoid = recent_visual_details(("窗边，台灯，旧的私密原话",))
+    reply = "给我看看 @昵称 123456 https://example.com"
+    prompt = status_polish_request(scene, reply, avoid)
+    assert "窗边" in prompt and "台灯" in prompt
+    assert all(word not in prompt for word in ("旧的私密原话", "昵称", "123456", "example.com"))
+    assert polished_status_scene(scene, reply, "给我看看 … … …") == scene
+
+
+async def test_memory_is_scoped_and_only_uses_acknowledged_images(plugin):
+    from gemini_drawer.core.history import history_store
+
+    store = history_store()
+    for i in range(14):
+        store.save({
+            "id": str(i), "started_at": f"2026-12-29T10:{i:02d}:00", "revision": 1,
+            "source": "gemini_selfie" if i == 13 else "gemini_autonomous_draw",
+            "status": "success", "sent_count": 0 if i == 12 else 1,
+            "group_id": "g" if i == 11 else "", "user_id": "other" if i == 10 else "42",
+            "prompt": f"手持近景自拍，窗边，过去的私密原话{i}",
+        })
+    assert history_store().recent_status_prompts("other", "g")[0].endswith("11")
+    assert history_store().recent_status_prompts("other", "")[0].endswith("10")
+    recent = history_store().recent_status_prompts("42", "")
+    assert len(recent) == 8 and recent[0].endswith("9") and recent[-1].endswith("2")
+    await chat(plugin)
+    data = plugin._run_media_tool.await_args.args[4]
+    assert "手持近景" not in data["requested_action"]
+    assert data["recent_visual_details"] == "窗边" and "过去的私密原话" not in str(data)
+
+
 @pytest.mark.parametrize("case", ["polished", "unavailable", "off", "echo", "failed_send", "failed_draw"])
 async def test_reply_to_image_pipeline_without_real_requests(runtime, case, monkeypatch, tmp_path):  # noqa: F811
     from gemini_drawer.core.history import history_store
@@ -293,6 +385,7 @@ async def test_reply_to_image_pipeline_without_real_requests(runtime, case, monk
     configure(runtime, "image", backup=False)
     config = plugin.get_plugin_config_data()
     config["selfie"]["polish_enable"] = case != "off"
+    config["selfie"]["polish_template"] = "普通自拍专用模板 {original_prompt}"
     monkeypatch.setattr(plugin, "get_plugin_config_data", lambda: config)
     plugin.ctx.llm = SimpleNamespace(
         get_available_models=AsyncMock(return_value=[] if case == "unavailable" else ["replyer"]),
@@ -320,7 +413,9 @@ async def test_reply_to_image_pipeline_without_real_requests(runtime, case, monk
         runtime.send.image.assert_awaited_once()
         assert runtime.send.image.await_args.args[1] == "stream-1"
         assert runtime.send.image.await_args.kwargs["sync_to_maisaka_history"]
-    content = json.loads(runtime.requests[0].content)["messages"][0]["content"]
+    payload = json.loads(runtime.requests[0].content)
+    content = payload["messages"][0]["content"]
+    assert payload["image_config"]["aspect_ratio"] == status_aspect_ratio(content[0]["text"])
     assert [p["image_url"]["url"] for p in content if p["type"] == "image_url"] == [
         "data:image/png;base64," + REFERENCE_B64,
     ]
@@ -330,7 +425,12 @@ async def test_reply_to_image_pipeline_without_real_requests(runtime, case, monk
     if case in {"unavailable", "off"}:
         plugin.ctx.llm.generate.assert_not_awaited()
     elif case != "echo":
+        plugin.ctx.llm.generate.assert_awaited_once()
+        assert plugin.ctx.llm.generate.await_args.kwargs["temperature"] == 0.8
         polish = plugin.ctx.llm.generate.await_args.kwargs["prompt"]
+        assert "普通自拍专用模板" not in polish
+        framing = polish.split("取景与备选动作：")[1].split("。")[0]
+        assert framing in content[0]["text"]
         assert REPLY in polish and SOURCE not in polish
         assert "喷壶" in content[0]["text"]
     assert all(text not in str(content) for text in (REPLY, SOURCE, "chat-photo"))
@@ -339,6 +439,7 @@ async def test_reply_to_image_pipeline_without_real_requests(runtime, case, monk
     assert detail["source"] == "gemini_autonomous_draw" and detail["reference_count"] == 1
     assert REPLY not in detail["prompt"] and SOURCE not in detail["prompt"]
     assert detail["sent_count"] == (0 if case.startswith("failed") else 1)
+    assert bool(store.recent_status_prompts("42", "")) == (not case.startswith("failed"))
     assert plugin._autonomous_quota.rows["stream-1"]["count"] == 1
 
 

@@ -45,10 +45,15 @@ class GeminiProvider(Provider):
             ],
         }
 
-        if endpoint.image_size:
+        if endpoint.image_size or request.aspect_ratio:
+            image_config = {}
+            if endpoint.image_size:
+                image_config["imageSize"] = endpoint.image_size
+            if request.aspect_ratio:
+                image_config["aspectRatio"] = request.aspect_ratio
             payload["generationConfig"] = {
                 "responseModalities": ["TEXT", "IMAGE"],
-                "imageConfig": {"imageSize": endpoint.image_size},
+                "imageConfig": image_config,
             }
 
         stream = self.wants_stream(endpoint)

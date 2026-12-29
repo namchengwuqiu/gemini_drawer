@@ -98,3 +98,27 @@ def test_chat_protocol_is_unchanged():
     call = GptImageProvider().build(endpoint, DrawRequest(prompt="图片比例9:16"))
     assert call.json["image_config"] == {"image_size": "2K"}
     assert "size" not in call.json
+
+
+@pytest.mark.parametrize(("ratio", "expected"), [
+    ("4:3", "2048x1536"), ("3:4", "1536x2048"), ("16:9", "2048x1152"), ("9:16", "1152x2048"),
+])
+def test_status_ratio_overrides_square_reference_and_prompt(ratio, expected):
+    request = DrawRequest("底图比例1:1", [reference(640, 640)], ["image/jpeg"], aspect_ratio=ratio)
+    endpoint = Endpoint(type="test", url="https://example.com/v1/images/edits",
+                        model="gpt-image-2.6-sunburst", image_size="2K")
+    assert GptImageProvider().build(endpoint, request).data["size"] == expected
+
+
+@pytest.mark.parametrize("size", [None, "2K"])
+def test_status_ratio_passed_to_other_backends(size):
+    from gemini_drawer.providers import AgnesImageProvider, GeminiProvider, OpenAICompatProvider
+
+    request = DrawRequest("环境半身", aspect_ratio="4:3")
+    endpoint = Endpoint(type="test", url="https://example.com", model="gemini-flash-image", image_size=size)
+    config = GeminiProvider().build(endpoint, request).json["generationConfig"]["imageConfig"]
+    assert config["aspectRatio"] == "4:3" and config.get("imageSize") == size
+    chat = OpenAICompatProvider().build(endpoint, request).json
+    config = chat["extra_body"]["google"]["image_config"]
+    assert config["aspect_ratio"] == "4:3" and config.get("image_size") == size
+    assert AgnesImageProvider().build(endpoint, request).json["ratio"] == "4:3"

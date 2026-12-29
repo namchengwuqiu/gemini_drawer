@@ -38,6 +38,9 @@ _COMMON_RATIOS = {(1, 1), (2, 3), (3, 2), (3, 4), (4, 3), (4, 5), (5, 4),
 
 
 def _requested_ratio(request: DrawRequest) -> float | None:
+    if request.aspect_ratio:
+        width, height = map(int, request.aspect_ratio.split(":"))
+        return width / height
     # 明确写在提示词里的画幅优先于参考图；最后一次指定优先。
     ratios = []
     for match in _RATIO_PATTERN.finditer(request.prompt):

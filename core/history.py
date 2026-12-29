@@ -82,6 +82,22 @@ class DrawingHistoryStore:
                 ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?
             )""", (MAX_RECORDS,))
 
+    def recent_status_prompts(self, user_id: str, group_id: str) -> tuple[str, ...]:
+        """群内共享取景记忆，私聊按用户区分。多图响应只要首张确认送达就计入。"""
+        if not self.path.exists() or not (user_id or group_id):
+            return ()
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT json_extract(payload, '$.prompt') FROM drawings
+                WHERE status = 'success'
+                  AND json_extract(payload, '$.source') = 'gemini_autonomous_draw'
+                  AND json_extract(payload, '$.sent_count') > 0
+                  AND json_extract(payload, '$.group_id') = ?
+                  AND (? != '' OR json_extract(payload, '$.user_id') = ?)
+                ORDER BY started_at DESC, id DESC LIMIT 8
+            """, (group_id, group_id, user_id))
+            return tuple(prompt for (prompt,) in rows if isinstance(prompt, str))
+
     def statistics(self, period: str) -> dict:
         """按开始时间滚动统计。SQL 只投影计时和尝试数据，不加载提示词或缩略图。"""
         days = {"24h": 1, "7d": 7, "30d": 30}

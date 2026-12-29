@@ -45,16 +45,19 @@ def build_chat_completions_call(
         "stream": stream,
     }
 
-    if size := endpoint.image_size:
+    size = endpoint.image_size
+    if size or request.aspect_ratio:
         mode = chat_image_size_mode(endpoint.model_name)
-        image_config = {"image_size": size}
+        image_config = {}
+        if size and (mode != "model_suffix" or size == "1K"):
+            image_config["image_size"] = size
+        if request.aspect_ratio:
+            image_config["aspect_ratio"] = request.aspect_ratio
+        if mode == "model_suffix" and size:
+            payload["model"] = web_gemini_model_for_size(endpoint.model_name, size)
         if mode == "google_extra_body":
             payload["extra_body"] = {"google": {"image_config": image_config}}
-        elif mode == "model_suffix":
-            payload["model"] = web_gemini_model_for_size(endpoint.model_name, size)
-            if size == "1K":
-                payload["image_config"] = image_config
-        else:
+        elif image_config:
             # 兼容采用 OpenRouter 风格字段的 Chat 中转；实际档位由上游决定。
             payload["image_config"] = image_config
 

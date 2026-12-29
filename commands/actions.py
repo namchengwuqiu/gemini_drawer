@@ -14,7 +14,7 @@ from ..config import (
     DEFAULT_SELFIE_VIDEO_POLISH_TEMPLATE,
     LEGACY_SELFIE_BASE_PROMPT,
 )
-from ..core.autonomous import status_polish_request
+from ..core.autonomous import polished_status_scene, status_aspect_ratio, status_polish_request
 from ..core.budget import (
     DRAW_COMMAND_TIMEOUT_MS,
     HOST_RETURN_MARGIN_SECONDS,
@@ -157,6 +157,8 @@ class _DrawActionMixin:
             prompt=prompt,
             images=images,
             mime_types=[get_image_mime_type(img) for img in images],
+            aspect_ratio=(status_aspect_ratio(self.action_data["requested_action"])
+                          if self.action_data.get("autonomous_reply") else None),
         )
         return await run_drawing(
             request=request,
@@ -407,8 +409,12 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
         # 回复只参与润色，关闭润色或润色失败时沿用不含聊天原文的原始画面。
         reply = getattr(self, "action_data", {}).get("autonomous_reply")
         if reply:
-            scene_request = status_polish_request(scene_request, reply)
-        temperature = self.free_improvise_temperature if free_improvise else self.polish_temperature
+            polish_prompt = status_polish_request(scene_request, reply, self.action_data.get("recent_visual_details", ""))
+            temperature = 0.8
+        else:
+            template = self.get_config(self.polish_template_key, "") or self.polish_template_default
+            polish_prompt = self._render_polish_template(template, scene_request)
+            temperature = self.free_improvise_temperature if free_improvise else self.polish_temperature
 
         for attempt in range(1, 4):
             try:
@@ -420,10 +426,9 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
                         logger.warning(f"润色模型 '{model_name}' 不存在，使用原始提示词")
                         return original_prompt
 
-                    template = self.get_config(self.polish_template_key, "") or self.polish_template_default
                     logger.info(f"正在润色{self.feature_name}提示词")
                     generate_kwargs = {
-                        "prompt": self._render_polish_template(template, scene_request),
+                        "prompt": polish_prompt,
                         "task_name": model_name,
                         "request_type": self.polish_request_type,
                         "temperature": temperature,
@@ -445,9 +450,8 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
 
                     response = result.get("response")
                     if result.get("success") and isinstance(response, str) and response.strip():
-                        # 润色器偶尔原样复述输入，此时沿用本地画面，避免把整句对话传到绘图渠道。
-                        if reply and len(reply) >= 10 and reply in response:
-                            return original_prompt
+                        if reply:
+                            response = polished_status_scene(scene_request, reply, response)
                         final_prompt = self._assemble_polished_prompt(response, identity_prompt)
                         logger.debug(f"润色完成，共 {len(final_prompt)} 字符")
                         return final_prompt

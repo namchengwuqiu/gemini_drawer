@@ -40,7 +40,7 @@ class AgnesImageProvider(Provider):
             "model": endpoint.model_name or DEFAULT_MODEL,
             "prompt": request.prompt,
             "size": endpoint.image_size or "2K",
-            "ratio": "1:1",
+            "ratio": request.aspect_ratio or "1:1",
             "extra_body": extra_body,
         }
         if response_format == "b64_json" and not request.has_image:

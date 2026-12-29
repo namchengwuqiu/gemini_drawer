@@ -98,6 +98,8 @@ class DrawRequest:
     prompt: str
     images: List[bytes] = field(default_factory=list)
     mime_types: List[str] = field(default_factory=list)
+    # 调用方选定的画幅优先于提示词和参考图。普通绘图保持原有推断方式。
+    aspect_ratio: Optional[str] = None
 
     def __post_init__(self) -> None:
         if len(self.images) != len(self.mime_types):

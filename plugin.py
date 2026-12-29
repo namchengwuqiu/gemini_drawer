@@ -16,7 +16,7 @@ from .config import GeminiDrawerConfig
 from .core.budget import DRAW_COMMAND_TIMEOUT_MS, VIDEO_COMMAND_TIMEOUT_MS, MediaDeliveryUncertain
 from .core.managers import data_manager, key_manager
 from .core.storage import initialize_storage, migrate_legacy_config
-from .core.autonomous import AutonomousQuota, ordinary_chat, status_selfie_scene
+from .core.autonomous import AutonomousQuota, ordinary_chat, recent_visual_details, status_selfie_scene
 from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
 from .core.channel_test import ChannelTests
@@ -1012,6 +1012,11 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         if not await asyncio.to_thread(reference.is_file):
             self._get_logger().warning("[GeminiDrawer] 缺少人设底图，已跳过状态照")
             return
+        try:
+            recent = await asyncio.to_thread(history_store().recent_status_prompts, user_id, group_id)
+        except (OSError, ValueError) as exc:
+            self._get_logger().warning("[GeminiDrawer] 读取近期状态照失败，本次不参考历史: %s", type(exc).__name__)
+            recent = ()
         # 查询期间可能有其他媒体开始生成或配置改变，提交前再次检查。
         quota = self._autonomous_quota
         cfg = self.config.autonomous
@@ -1024,13 +1029,14 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         if reason:
             self._get_logger().warning("[GeminiDrawer] 状态照未提交: %s", reason)
             return
-        scene = status_selfie_scene(reply, datetime.fromtimestamp(now, ZoneInfo(cfg.timezone)))
+        scene = status_selfie_scene(reply, datetime.fromtimestamp(now, ZoneInfo(cfg.timezone)), recent)
         self._get_logger().info("[GeminiDrawer] %s触发聊天状态照", "群聊" if group_id else "私聊")
         self._status_photos.add(sid)
         try:
             result = await self._run_media_tool(
                 "gemini_autonomous_draw", SelfieGenerateAction, sid, "selfie",
-                {"requested_action": scene, "autonomous_reply": reply, "single_image_only": True},
+                {"requested_action": scene, "autonomous_reply": reply, "single_image_only": True,
+                 "recent_visual_details": recent_visual_details(recent)},
                 user_id=user_id, group_id=group_id,
             )
             if not result.get("success"):
