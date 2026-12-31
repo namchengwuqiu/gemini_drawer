@@ -19,7 +19,7 @@ from .endpoints import _channel_fields, _make_endpoint, available_keys
 from .channel_order import MAX_REQUEST_ORDER, channel_order_key, reposition_channel, request_order
 from .managers import DataManager, KeyManager, key_channel
 from .history import DrawingHistoryStore
-from .prompt_references import minimum_reference_images
+from .prompt_references import effective_refs, manual_type, minimum_reference_images, preset_command, reference_key, reference_type
 from .protocols import IMAGE_PROTOCOLS, VIDEO_PROTOCOLS, normalize_protocol
 
 
@@ -38,6 +38,19 @@ def _version(kind: str, value: Any) -> str:
         # 使用统计、自动禁用状态在绘图时会改变，不让这些字段阻断配置编辑。
         value = {field: value.get(field) for field in ("value", "type", "max_errors")}
     return _digest(value)
+
+
+def _classification(data: dict, kind: str, name: str, entry: dict) -> dict:
+    automatic = entry["refs"] if kind == "gallery" else minimum_reference_images(entry["content"])
+    mode = manual_type(data, kind, name, entry)
+    return {"automatic_refs": automatic, "manual_type": mode,
+            "minimum_reference_images": effective_refs(automatic, mode)}
+
+
+def _prompt_version(data: dict, kind: str, name: str, entry) -> str:
+    if kind in ("gallery", "banana"):
+        return _digest([entry, manual_type(data, kind, name, entry)])
+    return _version(kind, entry)
 
 
 def _masked(value: str) -> str:
@@ -83,7 +96,7 @@ class DrawerWebUI:
         keys = _read(self.keys.keys_file, {"keys": [], "current_index": 0})
         if any(not isinstance(data.get(field, {}), dict) for field in ("channels", "prompts")):
             raise ValueError("data.json 的 channels 和 prompts 必须是对象。")
-        flags = ("disabled_prompts", "disabled_banana", "disabled_gallery")
+        flags = ("disabled_prompts", "disabled_banana", "disabled_gallery", "banana_reference_types", "gallery_reference_types")
         if any(not isinstance(data.get(field, {}), dict) for field in flags):
             raise ValueError("data.json 的禁用词条配置必须是对象。")
         if not isinstance(keys.get("keys", []), list) or any(
@@ -143,8 +156,8 @@ class DrawerWebUI:
             raise ValueError("页码必须是正整数。")
         if kind == "banana":
             return self._list_banana(search, page, prompt_status, prompt_type)
-        # 全文搜索不占用渠道和 Key 的锁。
-        gallery_names = self.data.gallery.search(search, prompt_type) if kind == "gallery" else []
+        if kind == "gallery":
+            return self._list_gallery(search, page, prompt_status, prompt_type)
         with self.data.lock, self.keys.lock:
             data, keys = self._snapshot()
             disabled = data.get(f"disabled_{kind}", {})
@@ -153,22 +166,6 @@ class DrawerWebUI:
                 status_name = "disabled" if name in disabled else "enabled"
                 return prompt_status in ("all", status_name)
 
-            if kind == "gallery":
-                names = [name for name in gallery_names if matches_status(name)]
-                result = self._page(names, page, data, keys)
-                rows = []
-                entries = self.data.gallery.get_page(result["rows"])
-                for name in result["rows"]:
-                    entry = entries.get(name)
-                    if entry:
-                        rows.append({"id": name, "name": name, "version": _version(kind, entry),
-                                     "section_title": f"{entry['section_title']} · {entry['source_title']}",
-                                     "preview": entry["content"][:160], "length": len(entry["content"]),
-                                     "enabled": name not in disabled, "restricted": bool(entry["restricted"]),
-                                     "ready": bool(entry["ready"]), "minimum_reference_images": entry["refs"]})
-                result["rows"] = rows
-                result["gallery"] = {"synced_at": self.data.gallery.synced_at()}
-                return result
             key_rows = [
                 {"id": record_id, "version": _version("keys", raw), "name": _masked(raw["value"]),
                  "channel": key_channel(raw), "status": raw.get("status", "active"),
@@ -251,6 +248,29 @@ class DrawerWebUI:
                 "gallery": self.data.gallery.count(),
                 "banana": self.data.count_banana_entries(show_restricted=True)}
 
+    def _list_gallery(self, search: str, page: int, status: str, prompt_type: str) -> Dict[str, Any]:
+        with self.data.lock, self.keys.lock:
+            data, keys = self._snapshot()
+        # 全文检索与分类筛选使用同一份设置，扫描时不占用渠道和 Key 的锁。
+        disabled = data.get("disabled_gallery", {})
+        names = self.data.gallery.search(search, prompt_type, data.get("gallery_reference_types", {}))
+        if status != "all":
+            names = [name for name in names if (name in disabled) == (status == "disabled")]
+        result = self._page(names, page, data, keys)
+        entries = self.data.gallery.get_page(result["rows"])
+        rows = []
+        for name in result["rows"]:
+            entry = entries.get(name)
+            if entry:
+                rows.append({"id": name, "name": name, "version": _prompt_version(data, "gallery", name, entry),
+                             "section_title": f"{entry['section_title']} · {entry['source_title']}",
+                             "preview": entry["content"][:160], "length": len(entry["content"]),
+                             "enabled": name not in disabled, "restricted": bool(entry["restricted"]),
+                             "ready": bool(entry["ready"]), **_classification(data, "gallery", name, entry)})
+        result["rows"] = rows
+        result["gallery"] = {"synced_at": self.data.gallery.synced_at()}
+        return result
+
     def _list_banana(self, search: str, page: int, status: str, prompt_type: str) -> Dict[str, Any]:
         if prompt_type not in ("all", "text", "single", "multi"):
             raise ValueError("大香蕉词库类型只支持全部、文生图、单图或多图。")
@@ -268,8 +288,8 @@ class DrawerWebUI:
             if keyword and keyword not in f"{aliases[name]} {name} {json.dumps(entry, ensure_ascii=False)}".casefold():
                 continue
             if prompt_type != "all":
-                refs = minimum_reference_images(entry["content"])
-                if prompt_type != ("text" if refs == 0 else "single" if refs == 1 else "multi"):
+                refs = _classification(data, "banana", name, entry)["minimum_reference_images"]
+                if prompt_type != reference_type(refs):
                     continue
             names.append(name)
         result = self._page(names, page, data, keys)
@@ -277,8 +297,8 @@ class DrawerWebUI:
         for name in result["rows"]:
             entry = entries[name]
             content = entry["content"]
-            rows.append({"id": name, "name": aliases[name], "version": _version("banana", entry),
-                         "enabled": name not in disabled, "minimum_reference_images": minimum_reference_images(content),
+            rows.append({"id": name, "name": aliases[name], "version": _prompt_version(data, "banana", name, entry),
+                         "enabled": name not in disabled, **_classification(data, "banana", name, entry),
                          "section_title": entry.get("section_title") or "未分类",
                          "preview": content[:160], "length": len(content),
                          "restricted": bool(entry.get("restricted", False))})
@@ -314,11 +334,11 @@ class DrawerWebUI:
                 if not entry or not alias:
                     raise ValueError("词条已更新或不存在，请刷新词库列表。")
                 content = entry["content"]
-                minimum_images = entry["refs"] if kind == "gallery" else minimum_reference_images(content)
-                prefix = "/多图+" if minimum_images > 1 else "/+"
+                classification = _classification(self.data._load_data(), kind, record_id, entry)
+                command = preset_command(alias, classification["minimum_reference_images"])
                 result = {"id": record_id, "readonly": True,
                           "payload": {"text": content, "source_title": entry.get("source_title") or record_id,
-                                      "command": f"{prefix}{alias}", "minimum_reference_images": minimum_images,
+                                      "command": command, **classification,
                                       "section_title": entry.get("section_title") or "未分类",
                                       "prompt_id": str(entry.get("prompt_id") or ""),
                                       "restricted": bool(entry.get("restricted", False))}}
@@ -341,7 +361,7 @@ class DrawerWebUI:
             else:
                 if not isinstance(raw, str):
                     raise ValueError("该提示词不是文本，请先检查 data.json 中的记录格式。")
-                payload = {"text": raw}
+                payload = {"text": raw, "command": preset_command(record_id, minimum_reference_images(raw))}
                 has_key = False
             result = {"id": record_id, "version": _version(kind, raw), "payload": payload,
                       "has_key": has_key}
@@ -358,18 +378,40 @@ class DrawerWebUI:
             self.data.data = previous_data
             raise
 
+    def _checked_prompt(self, data: dict, kind: str, record_id: str, version: str):
+        if kind == "gallery":
+            entry = self.data.gallery.get(record_id)
+        else:
+            entries = self._banana_entries()[1] if kind == "banana" else data.get("prompts", {})
+            entry = entries.get(record_id)
+        if entry is None or _prompt_version(data, kind, record_id, entry) != version:
+            raise ValueError("词条或分类已修改，请刷新后重试。")
+        return entry
+
+    def set_prompt_type(self, kind: str, record_id: str, version: str, prompt_type: str) -> dict:
+        labels = {"text": "文生图", "single": "单图", "multi": "多图"}
+        if kind not in ("gallery", "banana") or prompt_type not in ("auto", *labels):
+            raise ValueError("请选择扩展词库和有效的参考图类型。")
+        with self.data.lock, self.keys.lock:
+            data, _ = self._snapshot()
+            entry = self._checked_prompt(data, kind, record_id, version)
+            key = reference_key(kind, record_id, entry)
+            overrides = data.setdefault(f"{kind}_reference_types", {})
+            if prompt_type == "auto":
+                overrides.pop(key, None)
+                message = "已恢复自动识别"
+            else:
+                overrides[key] = prompt_type
+                message = f"已手动设为{labels[prompt_type]}，更新词库后保留"
+            self._save_data(data)
+            return {"id": record_id, "message": message}
+
     def set_prompt_enabled(self, kind: str, record_id: str, version: str, enabled: bool) -> Dict[str, Any]:
         if kind not in ("prompts", "banana", "gallery") or type(enabled) is not bool:
             raise ValueError("请选择提示词及有效的启用状态。")
         with self.data.lock, self.keys.lock:
             data, _ = self._snapshot()
-            if kind == "gallery":
-                entry = self.data.gallery.get(record_id)
-            else:
-                entries = self._banana_entries()[1] if kind == "banana" else data.get("prompts", {})
-                entry = entries.get(record_id)
-            if entry is None or _version(kind, entry) != version:
-                raise ValueError("词条已修改或删除，请刷新后重试。")
+            self._checked_prompt(data, kind, record_id, version)
             disabled = data.setdefault(f"disabled_{kind}", {})
             if enabled:
                 disabled.pop(record_id, None)

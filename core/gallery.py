@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from .prompt_references import effective_refs, reference_type
+
 logger = logging.getLogger(__name__)
 
 SCHEMA = """
@@ -60,21 +62,29 @@ class Gallery:
             f"SELECT * FROM prompts WHERE name IN ({placeholders})", names,
         )}
 
-    def candidates(self, refs, show_restricted):
-        return [row[0] for row in self._query(
+    def candidates(self, refs, show_restricted, overrides=None):
+        overrides = overrides or {}
+        names = [row[0] for row in self._query(
             "SELECT name FROM prompts WHERE refs=? AND ready=1 AND restricted<=?",
             (refs, int(show_restricted)),
-        )]
+        ) if row[0] not in overrides]
+        # 手动改入此类的词条仍须检查是否存在、是否为待填模板、是否限制级。
+        changed = [name for name, mode in overrides.items() if mode == reference_type(refs)]
+        for start in range(0, len(changed), 500):
+            for name, row in self.get_page(changed[start:start + 500]).items():
+                if row["ready"] and (show_restricted or not row["restricted"]):
+                    names.append(name)
+        return names
 
-    def search(self, keyword, prompt_type="all"):
-        # 与随机抽取共用导入时写入的 refs，先筛选再分页。
-        conditions = {"all": "1", "text": "refs=0", "single": "refs=1", "multi": "refs>=2"}
-        if prompt_type not in conditions:
+    def search(self, keyword, prompt_type="all", overrides=None):
+        if prompt_type not in ("all", "text", "single", "multi"):
             raise ValueError("画廊类型只支持全部、文生图、单图或多图。")
-        sql = "SELECT name FROM prompts WHERE " + conditions[prompt_type]
+        sql = "SELECT name, refs FROM prompts"
         params = ()
         if keyword:
-            sql += (" AND instr(lower(name || ' ' || source_title || ' ' || "
+            sql += (" WHERE instr(lower(name || ' ' || source_title || ' ' || "
                     "section_title || ' ' || content), lower(?)) > 0")
             params = (keyword,)
-        return [row[0] for row in self._query(sql + " ORDER BY rowid", params)]
+        overrides = overrides or {}
+        return [name for name, refs in self._query(sql + " ORDER BY rowid", params)
+                if prompt_type == "all" or reference_type(effective_refs(refs, overrides.get(name, "auto"))) == prompt_type]

@@ -21,6 +21,7 @@ from maibot_sdk.compat.base import BaseCommand
 from ..config import PLUGIN_DISPLAY_NAME
 from ..core.host_bridge import get_plugin_logger
 from ..core.managers import data_manager
+from ..core.prompt_references import minimum_reference_images, preset_command
 from .base_commands import CtxSendMixin
 
 logger = get_plugin_logger("plugin.gemini_drawer")
@@ -49,6 +50,7 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         user_text = "✨ 用户指令 ✨\n━━━━━━━━━━━━━━━━━━━━\n"
         user_text += "【绘图指令】\n"
         user_text += "▪️ /绘图 {描述词}: 文生图，根据文字描述生成图片\n"
+        user_text += "▪️ /文生图+{预设名称}: 只调用文生图预设，忽略附图、回复和头像\n"
         user_text += "▪️ /bnn {prompt}: 使用你的自定义prompt进行绘图\n"
         user_text += "▪️ /多图 {prompt}: 多图生图，需配合至少2张图片使用\n"
         user_text += "▪️ /多图+{预设名称}: 仅调用识别为多图的预设，需配合至少2张图片使用\n"
@@ -63,12 +65,12 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         user_text += "4. 单图预设未附图时使用自己头像"
 
         if self.get_config("behavior.enable_gallery_prompts", True):
-            user_text += "\n\n【提示词画廊】在管理页查编号，使用 /+画廊059 或 /多图+画廊编号"
+            user_text += "\n\n【提示词画廊】在管理页查编号并复制对应的调用指令"
 
         if banana_enabled:
             user_text += "\n\n【大香蕉扩展词库】\n"
             user_text += f"▪️ 当前可用 {len(banana_prompts)} 条"
-            user_text += "\n▪️ 单图用 `/+名称`，多图用 `/多图+名称`；同名词条自动编号"
+            user_text += "\n▪️ 文生图用 `/文生图+名称`，单图用 `/+名称`，多图用 `/多图+名称`；同名词条自动编号"
             user_text += "\n▪️ 名称与管理页一致，也支持 `/+ 完整名称`"
         else:
             user_text += "\n\n【大香蕉扩展词库】\n▪️ 当前未启用"
@@ -76,7 +78,10 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         if prompts_config:
             user_text += "\n\n【预设风格】\n"
             sorted_prompts = sorted(prompts_config.keys())
-            user_text += "\n".join([f"▪️ /+ {name}" for name in sorted_prompts])
+            user_text += "\n".join(
+                f"▪️ {preset_command(name, minimum_reference_images(prompts_config[name]))}"
+                for name in sorted_prompts
+            )
 
         # 构建原生 send.forward 格式的消息列表
         # 格式参考 hello_world_plugin: {"user_id": "0", "nickname": "xxx", "segments": [{"type": "text", "content": "xxx"}]}

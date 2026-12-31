@@ -45,7 +45,7 @@ from ..core.channel_url import (
     split_url_and_model,
 )
 from ..core.managers import key_manager, data_manager, key_channel
-from ..core.prompt_references import minimum_reference_images
+from ..core.prompt_references import preset_command
 from ..core.protocols import (
     IMAGE_PROTOCOLS, PROTOCOL_AUTO_WORDS, VIDEO_PROTOCOLS,
     normalize_protocol, protocol_choices_text,
@@ -861,11 +861,9 @@ class BananaPromptSearchCommand(BaseAdminCommand):
         lines = [f"🍌 大香蕉提示词搜索：`{keyword}`，命中 {len(matches)} 条，显示前 {min(limit, len(matches))} 条："]
         for key, content, restricted in matches[:limit]:
             restricted_mark = " [restricted]" if restricted else ""
-            minimum_images = minimum_reference_images(content)
-            if minimum_images > 1:
-                lines.append(f"▪️ /多图+{key}（至少 {minimum_images} 张参考图）{restricted_mark}")
-            else:
-                lines.append(f"▪️ /+ {key}{restricted_mark}")
+            minimum_images = data_manager.banana_references(key, entries[key])
+            required = f"（至少 {minimum_images} 张参考图）" if minimum_images > 1 else ""
+            lines.append(f"▪️ {preset_command(key, minimum_images)}{required}{restricted_mark}")
 
         if len(matches) > limit:
             lines.append(f"\n还有 {len(matches) - limit} 条未显示，请换更精确的关键词。")

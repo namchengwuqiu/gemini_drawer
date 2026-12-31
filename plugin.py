@@ -33,7 +33,7 @@ from .utils.config_file import _atomic_write_text
 from .commands.help_command import HelpCommand
 from .commands.draw_commands import (
     DRAW_COMMAND_PREFIXES,
-    CustomDrawCommand, TextToImageCommand, UniversalPromptCommand,
+    CustomDrawCommand, TextToImageCommand, TextPresetDrawCommand, UniversalPromptCommand,
     MultiImageDrawCommand, RandomPromptDrawCommand, RandomTextDrawCommand, VideoGenerateCommand,
     TextToVideoCommand
 )
@@ -436,6 +436,11 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             return {"ok": False, "message": "记录内容不是有效的 JSON。"}
         return await self._webui_call(self._webui.change, kind=kind, operation="save", record_id=record_id,
                                       version=version, payload=record)
+
+    @API("drawer_set_prompt_type", description="设置扩展词条的参考图类型或恢复自动识别", version="1")
+    async def drawer_set_prompt_type(self, kind: str, record_id: str, version: str, prompt_type: str) -> dict[str, Any]:
+        return await self._webui_call(self._webui.set_prompt_type, kind=kind, record_id=record_id,
+                                      version=version, prompt_type=prompt_type)
 
     @API("drawer_set_prompt_enabled", description="启用或禁用单条提示词", version="1")
     async def drawer_set_prompt_enabled(self, kind: str, record_id: str, version: str, enabled: bool) -> dict[str, Any]:
@@ -1396,6 +1401,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @Command("gemini_text_draw", description=TextToImageCommand.command_description, pattern=TextToImageCommand.command_pattern, timeout_ms=DRAW_COMMAND_TIMEOUT_MS)
     async def handle_text_draw(self, stream_id: str = "", message: Any = None, **kwargs: Any):
         return await self._run_command(TextToImageCommand, stream_id, message, kwargs.get("matched_groups"))
+
+    @Command("gemini_text_preset_draw", description=TextPresetDrawCommand.command_description, pattern=TextPresetDrawCommand.command_pattern, timeout_ms=DRAW_COMMAND_TIMEOUT_MS)
+    async def handle_text_preset_draw(self, stream_id: str = "", message: Any = None, **kwargs: Any):
+        return await self._run_command(TextPresetDrawCommand, stream_id, message, kwargs.get("matched_groups"))
 
     @Command("gemini_universal_prompt", description=UniversalPromptCommand.command_description, pattern=UniversalPromptCommand.command_pattern, timeout_ms=DRAW_COMMAND_TIMEOUT_MS)
     async def handle_universal_prompt(self, stream_id: str = "", message: Any = None, **kwargs: Any):

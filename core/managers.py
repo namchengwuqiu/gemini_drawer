@@ -37,7 +37,7 @@ from threading import RLock
 from typing import List, Tuple, Optional, Dict, Any
 from .host_bridge import get_plugin_logger
 from .gallery import Gallery
-from .prompt_references import minimum_reference_images
+from .prompt_references import effective_refs, manual_type, minimum_reference_images
 
 logger = get_plugin_logger("plugin.gemini_drawer.managers")
 
@@ -120,7 +120,8 @@ def _normalize_data_config(raw: Any) -> Dict[str, Any]:
     """校验 data.json 顶层结构；结构非法时抛 ValueError。"""
     if not isinstance(raw, dict):
         raise ValueError("顶层必须是 JSON 对象")
-    for field in ("prompts", "channels", "disabled_prompts", "disabled_banana", "disabled_gallery"):
+    for field in ("prompts", "channels", "disabled_prompts", "disabled_banana", "disabled_gallery",
+                  "banana_reference_types", "gallery_reference_types"):
         value = raw.get(field, {})
         if not isinstance(value, dict):
             raise ValueError(f"{field} 字段必须是对象")
@@ -549,24 +550,30 @@ class DataManager:
                 aliases[name] = alias
         return aliases
 
-    def preset_references(self, name: str, content: str) -> int:
-        # 修图编辑类即使正文省略“原图”，导入时也会标为至少一张。
-        if name.startswith("画廊"):
-            entry = self.gallery.get(name)
-            if entry and entry["content"] == content:
-                return entry["refs"]
-        return minimum_reference_images(content)
+    @_serialized()
+    def banana_references(self, name: str, entry: dict) -> int:
+        mode = manual_type(self._load_data(), "banana", name, entry)
+        return effective_refs(minimum_reference_images(entry["content"]), mode)
 
     def random_preset(self, refs: int, *, include_banana: bool, include_gallery: bool,
                       show_restricted: bool) -> Optional[Tuple[str, str]]:
-        """只为已有小词库推断张数。画廊使用导入时建立的索引，避免每次读数十 MB。"""
+        """按生效分类抽取，保留短名称但不以易变的别名存储分类。"""
         with self.lock:
-            prompts = self.get_effective_prompts(include_banana, show_restricted, short_names=True)
+            prompts = dict(self.get_prompts())
+            modes = {}
+            if include_banana:
+                aliases = self.get_banana_prompt_aliases(show_restricted)
+                for original, entry in self.get_banana_prompt_entries(show_restricted).items():
+                    alias = aliases[original]
+                    prompts[alias] = entry["content"]
+                    modes[alias] = manual_type(self.data, "banana", original, entry)
             disabled = set(self.data.get("disabled_gallery", {})) | set(self.data.get("prompts", {}))
+            overrides = self.data.get("gallery_reference_types", {})
         names = [name for name, text in prompts.items()
-                 if isinstance(text, str) and text.strip() and minimum_reference_images(text) == refs]
+                 if isinstance(text, str) and text.strip()
+                 and effective_refs(minimum_reference_images(text), modes.get(name, "auto")) == refs]
         if include_gallery:
-            names.extend(name for name in self.gallery.candidates(refs, show_restricted)
+            names.extend(name for name in self.gallery.candidates(refs, show_restricted, overrides)
                          if name not in disabled and name not in prompts)
         if not names:
             return None
@@ -574,34 +581,51 @@ class DataManager:
         if name in prompts:
             return name, prompts[name]
         entry = self.gallery.get(name)
-        if entry and entry["refs"] == refs and entry["ready"] and (show_restricted or not entry["restricted"]):
+        if (entry and effective_refs(entry["refs"], overrides.get(name, "auto")) == refs
+                and entry["ready"] and (show_restricted or not entry["restricted"])):
             return name, entry["content"]
         return None
 
-    @_serialized()
     def get_prompt_matches(
         self, name: str, include_banana: bool = True, show_restricted: bool = False,
         *, include_gallery: bool = True,
     ) -> Dict[str, str]:
-        """完整名称优先，其次解析短名称；未编号的重名标题返回所有候选。"""
+        matches = self.resolve_presets(name, include_banana, show_restricted, include_gallery=include_gallery)
+        return {key: content for key, (content, _) in matches.items()}
+
+    @_serialized()
+    def resolve_presets(
+        self, name: str, include_banana: bool = True, show_restricted: bool = False,
+        *, include_gallery: bool = True,
+    ) -> Dict[str, Tuple[str, int]]:
+        """用同一次查找解析正文及参考图要求，避免重名或重新编号导致分类串用。"""
         prompts, banana_names = self._effective_prompt_catalog(include_banana, show_restricted)
+        entries = self.get_banana_prompt_entries(show_restricted) if include_banana else {}
+
+        def banana(original):
+            entry = entries[original]
+            return entry["content"], self.banana_references(original, entry)
+
         if name in prompts:
-            return {name: prompts[name]}
+            for original, merged in banana_names.items():
+                if name == merged:
+                    return {name: banana(original)}
+            return {name: (prompts[name], minimum_reference_images(prompts[name]))}
         if name in self.data.get("disabled_prompts", {}) or name in self.data.get("disabled_banana", {}):
             return {}
         if include_gallery and name.startswith("画廊") and name not in self.data.get("disabled_gallery", {}):
             entry = self.gallery.get(name)
             if entry and (show_restricted or not entry["restricted"]):
-                return {name: entry["content"]}
+                mode = manual_type(self.data, "gallery", name, entry)
+                return {name: (entry["content"], effective_refs(entry["refs"], mode))}
         if not include_banana:
             return {}
         aliases = self.get_banana_prompt_aliases(show_restricted)
         for original, alias in aliases.items():
             if name == alias:
-                return {alias: prompts[banana_names[original]]}
-        entries = self.get_banana_prompt_entries(show_restricted)
+                return {alias: banana(original)}
         return {
-            alias: prompts[banana_names[original]]
+            alias: banana(original)
             for original, alias in aliases.items()
             if name == str(entries[original].get("source_title") or original.rsplit("/", 1)[-1]).strip()
         }

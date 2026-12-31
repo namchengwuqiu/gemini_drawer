@@ -304,7 +304,7 @@ def test_banana_page_shows_callable_numbered_names(store):
     row = result["rows"][0]
     assert row["name"] == "举猫猫2" and row["id"] == "大香蕉/B/举猫猫"
     detail = web.detail("banana", row["id"])
-    assert detail["payload"]["command"] == "/+举猫猫2"
+    assert detail["payload"]["command"] == "/文生图+举猫猫2"
     assert data.get_prompt_matches(row["name"]) == {row["name"]: "second"}
     assert data.banana_file.read_bytes() == before
 
@@ -656,3 +656,12 @@ def test_banana_reference_filter_combines_with_search_status_and_paging(store):
     assert web.list_records("banana", "海边", prompt_type="multi")["total"] == 0
     with pytest.raises(ValueError, match="类型"):
         web.list_records("banana", prompt_type="invalid")
+
+
+@pytest.mark.parametrize("content, prefix", [
+    ("满天星斗", "/文生图+"), ("重绘原图", "/+"), ("融合两张参考图", "/多图+"),
+])
+def test_local_prompt_detail_command(store, content, prefix):
+    web, data, _, _ = store
+    data.add_prompt("星空", content)
+    assert web.detail("prompts", "星空")["payload"]["command"] == prefix + "星空"

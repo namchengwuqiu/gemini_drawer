@@ -700,3 +700,59 @@ async def test_random_text_only_ignores_all_images(wire, monkeypatch, tmp_path, 
     cmd.get_source_image_bytes.assert_not_awaited()
     parts = json.loads(wire["requests"][0].content)["contents"][0]["parts"]
     assert parts == [{"text": "山谷里的日出"}]
+
+
+async def test_named_text_preset_sends_only_text(wire, monkeypatch, tmp_path):
+    import json
+    import re
+    from _components import component_metadata
+    from gemini_drawer.commands import draw_commands
+    from gemini_drawer.core.managers import DataManager
+    from gemini_drawer.plugin import CompatMessage
+
+    manager = DataManager(tmp_path / "data.json")
+    manager.add_prompt("星空", "山顶的银河")
+    monkeypatch.setattr(draw_commands, "data_manager", manager)
+    cmd = make_cmd(draw_commands.TextPresetDrawCommand)
+    component_metadata("handle_text_preset_draw")
+    assert re.search(cmd.command_pattern, "/文生图+星空")
+    assert not re.search(cmd.command_pattern, "/文生图随机")
+    cmd.message = CompatMessage({
+        "session_id": "stream-1", "user_id": "456", "reply_to": "123",
+        "raw_message": [{"type": "at", "data": "789"}, {"type": "text", "data": "/文生图+ 星空"},
+                        {"type": "image", "data": PNG_B64}],
+    })
+    cmd.get_source_image_bytes = AsyncMock(side_effect=AssertionError("不应取图"))
+    assert await cmd.execute() == (True, "绘图成功", True)
+    cmd.get_source_image_bytes.assert_not_awaited()
+    request, = wire["requests"]
+    assert json.loads(request.content)["contents"][0]["parts"] == [{"text": "山顶的银河"}]
+
+
+@pytest.mark.parametrize("name, notice", [
+    ("", "请输入预设名称"), ("不存在", "未找到提示词"), ("隐藏", "未找到提示词"),
+    ("头像", "/+头像"), ("合影", "/多图+合影"), ("风景", "/文生图+风景2"),
+])
+async def test_named_text_preset_rejects_invalid_names(wire, monkeypatch, tmp_path, name, notice):
+    from gemini_drawer.commands import draw_commands
+    from gemini_drawer.core.managers import DataManager
+    from gemini_drawer.plugin import CompatMessage
+
+    manager = DataManager(tmp_path / "data.json")
+    manager.add_prompt("头像", "重绘原图")
+    manager.add_prompt("合影", "融合两张参考图")
+    manager.save_banana_data({"prompts": {
+        "隐藏": {"content": "海边", "restricted": True},
+        "大香蕉/A/风景": {"source_title": "风景", "content": "重绘原图"},
+        "大香蕉/B/风景": {"source_title": "风景", "content": "星空"},
+    }})
+    monkeypatch.setattr(draw_commands, "data_manager", manager)
+    cmd = make_cmd(draw_commands.TextPresetDrawCommand)
+    cmd.message = CompatMessage({
+        "session_id": "stream-1", "user_id": "456",
+        "raw_message": [{"type": "text", "data": "/文生图+" + name}],
+    })
+    await cmd.execute()
+    assert wire["requests"] == []
+    assert notice in cmd.sent_texts[-1]
+    assert "/文生图+风景1" not in cmd.sent_texts[-1]

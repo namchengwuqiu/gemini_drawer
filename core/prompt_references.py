@@ -87,3 +87,36 @@ def minimum_reference_images(prompt: str) -> int:
     for match in _COUNTED_IMAGES.finditer(text):
         minimum = max(minimum, _number_value(match[match.lastgroup]))
     return minimum or int(bool(_SOURCE.search(text)))
+
+
+def reference_key(kind: str, name: str, entry: dict) -> str:
+    """画廊使用编号。大香蕉不同栏目可能共用 ID，旧格式没有 ID 时使用完整键。"""
+    if kind == "banana" and entry.get("prompt_id"):
+        section = str(entry.get("section_id") or "")
+        return f"id:{len(section)}:{section}:{entry['prompt_id']}"
+    return name
+
+
+def manual_type(data: dict, kind: str, name: str, entry: dict) -> str:
+    overrides = data.get(f"{kind}_reference_types", {})
+    return overrides.get(reference_key(kind, name, entry), "auto")
+
+
+def effective_refs(automatic: int, override: str) -> int:
+    if override == "text":
+        return 0
+    if override == "single":
+        return 1
+    if override == "multi":
+        return max(2, automatic)
+    return automatic
+
+
+def reference_type(refs: int) -> str:
+    return "text" if refs == 0 else "single" if refs == 1 else "multi"
+
+
+def preset_command(name: str, refs: int) -> str:
+    """根据实际参考图要求生成可直接发送的指令。"""
+    prefix = "/文生图+" if refs == 0 else "/+" if refs == 1 else "/多图+"
+    return prefix + name

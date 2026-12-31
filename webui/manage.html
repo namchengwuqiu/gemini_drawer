@@ -109,6 +109,14 @@
   .toolbar {
     margin-bottom: 16px;
   }
+  .reference-select {
+    width: 100%;
+    max-width: 158px;
+    min-height: 34px;
+    padding: 4px 6px;
+    font-size: 13px;
+    cursor: pointer;
+  }
   #prompt-type {
     width: 120px;
     cursor: pointer;
@@ -848,6 +856,7 @@
       $("fieldset").disabled = value;
       $("prompt-status").disabled = value;
       $("prompt-type").disabled = value;
+      document.querySelectorAll(".reference-select").forEach((node) => (node.disabled = value));
       $("history-status").disabled = value;
       $("table-wrap").setAttribute("aria-busy", String(value));
       if (!value) {
@@ -961,6 +970,7 @@
           $("library-meta").textContent = kind === "gallery"
             ? `/随机文生图 只抽文生图，/随机 只抽单图。多图不参与随机。最近导入时间 ${result.gallery.synced_at ? formatTime(result.gallery.synced_at) : "尚未导入"}`
             : `内容只读，可单独禁用 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
+          $("library-meta").textContent += "。在参考图类型列直接修改，自动保存，更新词库后保留。";
           const state = await call("query", `${kind}_status`, {});
           watchLibrary(state);
           if (state.status === "error") showError(new Error(state.message));
@@ -1047,13 +1057,14 @@
           : kind === "channels"
           ? ["渠道 / API 地址", "模型 / 协议", "状态", "操作"]
           : ["banana", "gallery"].includes(kind)
-            ? ["名称 / 分类", "内容预览", "参考图 / 标记", "操作"]
+            ? ["名称 / 分类", "内容预览", "参考图类型 / 标记", "操作"]
             : ["名称", "内容预览", "参考图 / 长度", "操作"];
       $("columns").replaceChildren(
         ...titles.map((title, i) => {
           const cell = text("th", title);
           cell.scope = "col";
-          cell.style.width = ["28%", "32%", "16%", "24%"][i];
+          cell.style.width = (["banana", "gallery"].includes(kind)
+            ? ["26%", "32%", "21%", "21%"] : ["28%", "32%", "16%", "24%"])[i];
           return cell;
         }),
       );
@@ -1122,13 +1133,14 @@
           cells[0].append(text("span", record.enabled ? "已启用" : "已禁用",
             "badge" + (record.enabled ? " on" : "")));
           cells[1].append(text("div", record.preview));
-          cells[2].append(
-            text("div", referenceLabel(record.minimum_reference_images)),
-          );
-          if (["banana", "gallery"].includes(kind))
-            cells[2].append(
-              text("div", record.restricted ? "限制级" : "普通", "subline"),
-            );
+          if (["banana", "gallery"].includes(kind)) {
+            cells[2].append(referenceSelect(record));
+            if (record.minimum_reference_images > 1)
+              cells[2].append(text("div", `至少 ${record.minimum_reference_images} 张参考图`, "subline"));
+            cells[2].append(text("div", record.restricted ? "限制级" : "普通", "subline"));
+          } else {
+            cells[2].append(text("div", referenceLabel(record.minimum_reference_images)));
+          }
           if (record.ready === false) cells[2].append(text("div", "模板 · 不参与随机", "subline"));
           cells[2].append(text("div", `${record.length} 字符`, "subline"));
         }
@@ -1375,6 +1387,39 @@
       });
       $("fields").append(group);
     }
+    function referenceSelect(record) {
+      const select = document.createElement("select");
+      select.className = "maibot-select reference-select";
+      select.setAttribute("aria-label", `${record.name} 的参考图类型`);
+      const inferred = record.automatic_refs > 1 ? "多图" : referenceLabel(record.automatic_refs);
+      const options = {auto: `自动 · ${inferred}`, text: "手动 · 文生图", single: "手动 · 单图", multi: "手动 · 多图"};
+      for (const [value, label] of Object.entries(options)) {
+        const option = text("option", label);
+        option.value = value;
+        select.append(option);
+      }
+      select.value = record.manual_type;
+      select.title = "选择后立即保存，选“自动”恢复自动识别";
+      select.onchange = async () => {
+        if (busy) return;
+        setBusy(true);
+        $("error").hidden = true;
+        try {
+          const result = await call("action", "set_prompt_type", {
+            kind, record_id: record.id, version: record.version, prompt_type: select.value,
+          });
+          toast(result.message);
+        } catch (error) {
+          select.value = record.manual_type;
+          showError(error);
+          return;
+        } finally {
+          setBusy(false);
+        }
+        await load();
+      };
+      return select;
+    }
     function referenceLabel(minimum) {
       if (minimum == null) return "—";
       if (minimum === 0) return "文生图";
@@ -1605,7 +1650,8 @@
             readonly: true,
             wide: true,
           });
-          field("minimum_reference_images", "参考图要求", referenceLabel(data.minimum_reference_images), {
+          field("minimum_reference_images", "参考图要求",
+            (data.manual_type === "auto" ? "自动识别 · " : "手动指定 · ") + referenceLabel(data.minimum_reference_images), {
             readonly: true,
             wide: true,
           });
@@ -1633,7 +1679,9 @@
               ? "名称用于引用，编辑时保留原名称。"
               : "不能包含空白字符。",
           });
-        if (editKind === "prompts")
+        if (editKind === "prompts") {
+          if (record && data.command)
+            field("command", "调用指令", data.command, { readonly: true, wide: true });
           field("text", "提示词内容", data.text, {
             area: true,
             wide: true,
@@ -1641,7 +1689,7 @@
             rows: 10,
             maxLength: 45000,
           });
-        else if (editKind === "channels") {
+        } else if (editKind === "channels") {
           field("url", "API 地址", data.url, {
             required: true,
             type: "url",
