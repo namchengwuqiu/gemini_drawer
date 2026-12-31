@@ -4,6 +4,13 @@ from gemini_drawer.core.prompt_references import minimum_reference_images
 
 
 @pytest.mark.parametrize("prompt, expected", [
+    ("人物头像，背景是星空", 0),
+    ("画两只小猫，参考水彩插画风格", 0),
+    ("Draw a landscape. The image should have natural lighting.", 0),
+    ("Use the uploaded portrait to make a sticker.", 1),
+    ("以 REFERENCE_0 作为面部原型", 1),
+    ("保持原图人物的五官不变", 1),
+    ("将这张图改为漫画风格", 1),
     ("图一、图二、图三角色簇拥在一起，共同用手臂和身体比心。", 3),
     ("使用图2/3/4/5各角色的服装。", 5),
     ("第二到六张图是五个标准的玩偶，用作参考。", 6),

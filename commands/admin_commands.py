@@ -262,7 +262,7 @@ class DeletePromptCommand(BaseAdminCommand):
 
 class ViewPromptCommand(BaseAdminCommand):
     command_name: str = "gemini_view_prompt"
-    command_description: str = "查看本地预设或大香蕉词条的完整提示词"
+    command_description: str = "查看本地、大香蕉或画廊词条的完整提示词"
     command_pattern: str = r"^/查看提示词"
 
     async def handle_admin_command(self) -> Tuple[bool, Optional[str], bool]:
@@ -274,6 +274,7 @@ class ViewPromptCommand(BaseAdminCommand):
         matches = await asyncio.to_thread(
             data_manager.get_prompt_matches,
             name,
+            include_gallery=self.get_config("behavior.enable_gallery_prompts", True),
             include_banana=self.get_config("behavior.enable_banana_prompts", True),
             show_restricted=self.get_config("behavior.show_restricted", False),
         )

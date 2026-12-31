@@ -67,8 +67,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     name: str = Field(default="gemini_drawer", description="插件名称",
                       json_schema_extra=ui("插件名称", disabled=True))
-    version: str = Field(default="1.22.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
-    config_version: str = Field(default="1.22.0", description="配置版本",
+    version: str = Field(default="1.23.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
+    config_version: str = Field(default="1.23.0", description="配置版本",
                                 json_schema_extra=ui("配置版本", disabled=True))
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra=ui("启用插件"))
 
@@ -302,9 +302,14 @@ class BehaviorConfig(PluginConfigBase):
         description="是否启用大香蕉网站提示词作为只读扩展词库",
         json_schema_extra=ui("启用大香蕉提示词", "把大香蕉网站提示词作为只读扩展词库，用于 /+ 等提示词命令。"),
     )
+    enable_gallery_prompts: bool = Field(
+        default=True,
+        description="启用本地导入的 Prompt Gallery 画廊",
+        json_schema_extra=ui("启用提示词画廊", "允许按画廊编号调用，并纳入随机文生图和随机单图。"),
+    )
     show_restricted: bool = Field(
         default=False,
-        description="是否显示大香蕉网站中标记为猎奇/重口/限制级的提示词",
+        description="是否允许使用大香蕉和提示词画廊中标记为限制级的提示词",
         json_schema_extra=ui("显示限制级提示词", "开启后会显示被标记为猎奇、重口或限制级的提示词。请按使用场景谨慎开启。"),
     )
     banana_sync_on_load: bool = Field(

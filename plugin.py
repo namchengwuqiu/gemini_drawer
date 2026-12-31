@@ -1,3 +1,4 @@
+from builtins import ExceptionGroup
 from typing import Any, Mapping, Tuple, Optional, Type
 from pathlib import Path
 import asyncio
@@ -19,6 +20,7 @@ from .core.storage import initialize_storage, migrate_legacy_config
 from .core.autonomous import AutonomousQuota, ordinary_chat, recent_visual_details, status_selfie_scene
 from .core.guards import evaluate_access
 from .core.webui import DrawerWebUI
+from .core.gallery_update import update_gallery
 from .core.channel_test import ChannelTests
 from .core.history import history_store
 from .core.image_source import resolve_message_image_at
@@ -32,7 +34,7 @@ from .commands.help_command import HelpCommand
 from .commands.draw_commands import (
     DRAW_COMMAND_PREFIXES,
     CustomDrawCommand, TextToImageCommand, UniversalPromptCommand,
-    MultiImageDrawCommand, RandomPromptDrawCommand, VideoGenerateCommand,
+    MultiImageDrawCommand, RandomPromptDrawCommand, RandomTextDrawCommand, VideoGenerateCommand,
     TextToVideoCommand
 )
 from .commands.admin_commands import (
@@ -318,6 +320,8 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         self._storage_ready = False
         self._webui = DrawerWebUI(data_manager, key_manager)
         self._channel_tests = ChannelTests(self._webui)
+        self._gallery_update_task: Optional[asyncio.Task] = None
+        self._gallery_update_state: dict[str, Any] = {"job_id": "", "status": "idle", "message": ""}
         self._banana_update_task: Optional[asyncio.Task] = None
         self._banana_update_state: dict[str, Any] = {"job_id": "", "status": "idle", "message": ""}
         #: 插件持有的后台任务（如失败消息的延迟撤回）；卸载时统一取消（P1-5）
@@ -388,10 +392,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @API("drawer_list", description="读取绘图管理页面的分页数据", version="1")
     async def drawer_list(self, kind: str, search: str = "", page: int = 1,
                           channel: str = "", unassigned: bool = False, media_type: str = "all",
-                          status: str = "all", prompt_status: str = "all") -> dict[str, Any]:
+                          status: str = "all", prompt_status: str = "all", prompt_type: str = "all") -> dict[str, Any]:
         result = await self._webui_call(self._webui.list_records, kind=kind, search=search, page=page,
                                        channel=channel, unassigned=unassigned, media_type=media_type, status=status,
-                                       prompt_status=prompt_status)
+                                       prompt_status=prompt_status, prompt_type=prompt_type)
         if result["ok"] and kind == "channels":
             for row in result["rows"]:
                 row["test"] = self._channel_tests.status(row["id"], previews=False)
@@ -470,6 +474,44 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             raise
         except Exception:
             self._banana_update_state.update(status="error", message="更新失败，请查看插件日志并重试。")
+
+    @API("drawer_update_gallery", description="后台更新提示词画廊", version="1")
+    async def drawer_update_gallery(self) -> dict[str, Any]:
+        if self._gallery_update_task is None or self._gallery_update_task.done():
+            self._gallery_update_state = {
+                "job_id": f"gallery-{time.time_ns()}", "status": "running", "message": "正在检查画廊版本…",
+            }
+            self._gallery_update_task = asyncio.create_task(self._run_gallery_update())
+        return {"ok": True, **self._gallery_update_state}
+
+    @API("drawer_gallery_update_status", description="读取画廊更新进度", version="1")
+    async def drawer_gallery_update_status(self, job_id: str = "") -> dict[str, Any]:
+        if job_id and job_id != self._gallery_update_state["job_id"]:
+            return {"ok": False, "message": "更新任务已变化或插件已重载，请刷新页面核对画廊。"}
+        return {"ok": True, **self._gallery_update_state}
+
+    async def _run_gallery_update(self) -> None:
+        state = self._gallery_update_state
+        try:
+            proxy = self.config.proxy.proxy_url if self.config.proxy.enable else None
+            async with asyncio.timeout(600):
+                result = await update_gallery(data_manager.gallery, proxy, lambda msg: state.update(message=msg))
+            state.update(status="success", message=result)
+        except asyncio.CancelledError:
+            state.update(status="error", message="画廊更新已中断，原词库未修改。")
+            raise
+        except Exception as exc:
+            # 不把可能含有代理凭证的请求地址写入页面。
+            while isinstance(exc, ExceptionGroup):
+                exc = exc.exceptions[0]
+            if isinstance(exc, (httpx.HTTPError, TimeoutError)):
+                reason = "下载失败，请检查网络和代理后重试"
+            elif isinstance(exc, OSError):
+                reason = "文件写入失败，请检查数据目录权限和磁盘空间"
+            else:
+                reason = "数据校验或建库失败，请稍后重试"
+            state.update(status="error", message=f"画廊{reason}。原词库未修改。")
+            self.ctx.logger.warning(f"提示词画廊更新失败 ({type(exc).__name__})")
 
     def _begin_media_task(self, stream_id: str) -> None:
         key = str(stream_id or "").strip()
@@ -776,12 +818,13 @@ class GeminiDrawerPlugin(MaiBotPlugin):
 
     async def on_unload(self) -> None:
         await self._channel_tests.close()
-        if self._banana_update_task is not None and not self._banana_update_task.done():
-            self._banana_update_task.cancel()
-            try:
-                await self._banana_update_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._banana_update_task, self._gallery_update_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         await self._cancel_background_tasks()
         await self._save_video_guards()
         self._chat_replies.clear()
@@ -1365,6 +1408,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @Command("gemini_random_draw", description=RandomPromptDrawCommand.command_description, pattern=RandomPromptDrawCommand.command_pattern, timeout_ms=DRAW_COMMAND_TIMEOUT_MS)
     async def handle_random_draw(self, stream_id: str = "", message: Any = None, **kwargs: Any):
         return await self._run_command(RandomPromptDrawCommand, stream_id, message, kwargs.get("matched_groups"))
+
+    @Command("gemini_random_text_draw", description=RandomTextDrawCommand.command_description, pattern=RandomTextDrawCommand.command_pattern, timeout_ms=DRAW_COMMAND_TIMEOUT_MS)
+    async def handle_random_text_draw(self, stream_id: str = "", message: Any = None, **kwargs: Any):
+        return await self._run_command(RandomTextDrawCommand, stream_id, message, kwargs.get("matched_groups"))
 
     @Command("gemini_video_generate", description=VideoGenerateCommand.command_description, pattern=VideoGenerateCommand.command_pattern, timeout_ms=VIDEO_COMMAND_TIMEOUT_MS)
     async def handle_video_generate(self, stream_id: str = "", message: Any = None, **kwargs: Any):

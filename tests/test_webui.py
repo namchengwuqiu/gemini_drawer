@@ -76,7 +76,7 @@ def test_listing_is_paginated_searches_full_prompt_and_masks_keys(store):
 def test_local_prompt_list_updates_reference_count_after_edit(store):
     web, _, _, _ = store
     row, = web.list_records("prompts", search="头像")["rows"]
-    assert row["minimum_reference_images"] == 1
+    assert row["minimum_reference_images"] == 0  # “人物头像”未指定参考图
 
     prefix = "保留构图。" * 40
     web.change("prompts", "save", row["id"], row["version"], {
@@ -591,3 +591,68 @@ def test_prompt_status_filter_before_paging_and_after_enable(store, kind):
     assert web.list_records(kind, "风景 40", prompt_status="enabled")["total"] == 1
     with pytest.raises(ValueError, match="提示词状态"):
         web.list_records(kind, prompt_status="invalid")
+
+
+def test_gallery_import_pools_and_disable(store):
+    from gemini_drawer.core.gallery_import import build
+
+    web, data, _, _ = store
+    records = [
+        ("01", "日出", "自然风景", "山", '山上的{argument name="time" default="黎明"}'),
+        ("02", "重复", "自然风景", "山", "山上的黎明"),
+        ("03", "转绘", "人物", "动漫", "把参考图变成手绘插画"),
+        ("on-9", "合影", "人物", "组合", "合并两张参考图"),
+        ("05", "不参与", "性感写真", "写真", "一片海"),
+        ("06", "未填写", "海报", "设计", "【主体】 的海报"),
+        ("07", "无内容", "海报", "设计", " "),
+    ]
+    assert build(records, data.data_dir) == {"total": 7, "empty": 1, "duplicate": 1, "imported": 5}
+    data.save_banana_data({"prompts": {"旧库": "一只猫"}})
+    flags = dict(include_banana=False, include_gallery=True, show_restricted=False)
+    data.delete_prompt("头像")
+    assert data.random_preset(0, **flags) == ("画廊01", "山上的黎明")
+    assert data.random_preset(1, **flags) == ("画廊03", "把参考图变成手绘插画")
+    assert not data.get_prompt_matches("画廊05")
+    assert data.get_prompt_matches("画廊05", show_restricted=True) == {"画廊05": "一片海"}
+    assert not data.get_prompt_matches("画廊01", include_gallery=False)
+    assert data.get_prompt_matches("画廊01", include_banana=False) == {"画廊01": "山上的黎明"}
+    assert web.detail("gallery", "画廊on-9")["payload"]["command"] == "/多图+画廊on-9"
+    result = web.list_records("gallery", "黎明")
+    assert result["counts"]["gallery"] == 5
+    row, = result["rows"]
+    assert row["minimum_reference_images"] == 0
+    web.set_prompt_enabled("gallery", row["id"], row["version"], False)
+    assert not data.get_prompt_matches("画廊01")
+    assert data.random_preset(0, **flags) is None
+    assert web.list_records("gallery", prompt_status="disabled")["total"] == 1
+    assert data.get_prompt_matches("旧库") == {"旧库": "一只猫"}
+    build(records, data.data_dir)
+    assert not data.get_prompt_matches("画廊01")
+    web.set_prompt_enabled("gallery", row["id"], row["version"], True)
+    assert data.random_preset(0, **flags) == ("画廊01", "山上的黎明")
+
+
+def test_banana_reference_filter_combines_with_search_status_and_paging(store):
+    web, data, _, _ = store
+    entries = {f"大香蕉/山/{i}": f"山间日出 {i}" for i in range(23)}
+    entries.update({
+        "大香蕉/A/日出": {"source_title": "日出", "content": "按参考图画山间日出"},
+        "大香蕉/B/日出": {"source_title": "日出", "content": "融合三张参考图"},
+        "大香蕉/C/合成": "使用图一和图二合成一张",
+        "大香蕉/D/海": "海边黄昏",
+    })
+    data.save_banana_data({"prompts": entries})
+    data.data["disabled_banana"] = {"大香蕉/山/1": True}
+    data.save_data()
+    assert web.list_records("banana")["total"] == len(entries)
+    result = web.list_records("banana", "山间", page=2, prompt_type="text", prompt_status="enabled")
+    assert result["total"] == 22 and len(result["rows"]) == 2
+    assert all(row["minimum_reference_images"] == 0 for row in result["rows"])
+    assert web.list_records("banana", prompt_status="disabled", prompt_type="text")["total"] == 1
+    single, = web.list_records("banana", prompt_type="single")["rows"]
+    assert single["name"] == "日出1" and single["minimum_reference_images"] == 1
+    multi = web.list_records("banana", prompt_type="multi")
+    assert [(row["name"], row["minimum_reference_images"]) for row in multi["rows"]] == [("日出2", 3), ("合成", 2)]
+    assert web.list_records("banana", "海边", prompt_type="multi")["total"] == 0
+    with pytest.raises(ValueError, match="类型"):
+        web.list_records("banana", prompt_type="invalid")

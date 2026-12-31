@@ -83,7 +83,8 @@ class DrawerWebUI:
         keys = _read(self.keys.keys_file, {"keys": [], "current_index": 0})
         if any(not isinstance(data.get(field, {}), dict) for field in ("channels", "prompts")):
             raise ValueError("data.json 的 channels 和 prompts 必须是对象。")
-        if any(not isinstance(data.get(field, {}), dict) for field in ("disabled_prompts", "disabled_banana")):
+        flags = ("disabled_prompts", "disabled_banana", "disabled_gallery")
+        if any(not isinstance(data.get(field, {}), dict) for field in flags):
             raise ValueError("data.json 的禁用词条配置必须是对象。")
         if not isinstance(keys.get("keys", []), list) or any(
             not isinstance(key, dict) or not isinstance(key.get("value"), str)
@@ -131,7 +132,7 @@ class DrawerWebUI:
 
     def list_records(self, kind: str, search: str = "", page: int = 1,
                      channel: str = "", unassigned: bool = False, media_type: str = "all",
-                     status: str = "all", prompt_status: str = "all") -> Dict[str, Any]:
+                     status: str = "all", prompt_status: str = "all", prompt_type: str = "all") -> Dict[str, Any]:
         if kind == "history":
             return self._include_counts(self._history().list_records(search, page, status))
         if prompt_status not in ("all", "enabled", "disabled"):
@@ -140,6 +141,10 @@ class DrawerWebUI:
             raise ValueError("渠道类型只支持全部、图片或视频。")
         if type(page) is not int or page < 1:
             raise ValueError("页码必须是正整数。")
+        if kind == "banana":
+            return self._list_banana(search, page, prompt_status, prompt_type)
+        # 全文搜索不占用渠道和 Key 的锁。
+        gallery_names = self.data.gallery.search(search, prompt_type) if kind == "gallery" else []
         with self.data.lock, self.keys.lock:
             data, keys = self._snapshot()
             disabled = data.get(f"disabled_{kind}", {})
@@ -148,30 +153,21 @@ class DrawerWebUI:
                 status_name = "disabled" if name in disabled else "enabled"
                 return prompt_status in ("all", status_name)
 
-            if kind == "banana":
-                banana, entries = self._banana_entries()
-                aliases = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True)
+            if kind == "gallery":
+                names = [name for name in gallery_names if matches_status(name)]
+                result = self._page(names, page, data, keys)
                 rows = []
-                for name, entry in entries.items():
-                    if not matches_status(name):
-                        continue
-                    alias = aliases[name]
-                    if search.casefold() not in (alias + " " + name + " " + json.dumps(entry, ensure_ascii=False)).casefold():
-                        continue
-                    content = entry["content"]
-                    rows.append({"id": name, "name": alias,
-                                 "section_title": entry.get("section_title") or "未分类",
-                                 "preview": content[:160], "length": len(content),
-                                 "restricted": bool(entry.get("restricted", False))})
-                result = self._page(rows, page, data, keys)
-                for row in result["rows"]:
-                    entry = entries[row["id"]]
-                    row["version"] = _version(kind, entry)
-                    row["enabled"] = row["id"] not in disabled
-                    row["minimum_reference_images"] = minimum_reference_images(entry["content"])
-                result["banana"] = {"synced_at": str(banana.get("synced_at") or "尚未同步"),
-                                    "remote_last_updated": str(banana.get("remote_last_updated") or "未知"),
-                                    "readonly": True}
+                entries = self.data.gallery.get_page(result["rows"])
+                for name in result["rows"]:
+                    entry = entries.get(name)
+                    if entry:
+                        rows.append({"id": name, "name": name, "version": _version(kind, entry),
+                                     "section_title": f"{entry['section_title']} · {entry['source_title']}",
+                                     "preview": entry["content"][:160], "length": len(entry["content"]),
+                                     "enabled": name not in disabled, "restricted": bool(entry["restricted"]),
+                                     "ready": bool(entry["ready"]), "minimum_reference_images": entry["refs"]})
+                result["rows"] = rows
+                result["gallery"] = {"synced_at": self.data.gallery.synced_at()}
                 return result
             key_rows = [
                 {"id": record_id, "version": _version("keys", raw), "name": _masked(raw["value"]),
@@ -252,7 +248,45 @@ class DrawerWebUI:
     def _counts(self, data: Dict[str, Any], keys: Dict[str, Any]) -> Dict[str, int]:
         return {"channels": len(data.get("channels", {})), "prompts": len(data.get("prompts", {})),
                 "keys": len(keys.get("keys", [])),
+                "gallery": self.data.gallery.count(),
                 "banana": self.data.count_banana_entries(show_restricted=True)}
+
+    def _list_banana(self, search: str, page: int, status: str, prompt_type: str) -> Dict[str, Any]:
+        if prompt_type not in ("all", "text", "single", "multi"):
+            raise ValueError("大香蕉词库类型只支持全部、文生图、单图或多图。")
+        # 在完整词库上分配别名，避免分类后同名词条重新编号。正文识别在锁外执行。
+        with self.data.lock, self.keys.lock:
+            data, keys = self._snapshot()
+            banana, entries = self._banana_entries()
+            aliases = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True)
+        disabled = data.get("disabled_banana", {})
+        keyword = search.casefold()
+        names = []
+        for name, entry in entries.items():
+            if status != "all" and (status == "disabled") != (name in disabled):
+                continue
+            if keyword and keyword not in f"{aliases[name]} {name} {json.dumps(entry, ensure_ascii=False)}".casefold():
+                continue
+            if prompt_type != "all":
+                refs = minimum_reference_images(entry["content"])
+                if prompt_type != ("text" if refs == 0 else "single" if refs == 1 else "multi"):
+                    continue
+            names.append(name)
+        result = self._page(names, page, data, keys)
+        rows = []
+        for name in result["rows"]:
+            entry = entries[name]
+            content = entry["content"]
+            rows.append({"id": name, "name": aliases[name], "version": _version("banana", entry),
+                         "enabled": name not in disabled, "minimum_reference_images": minimum_reference_images(content),
+                         "section_title": entry.get("section_title") or "未分类",
+                         "preview": content[:160], "length": len(content),
+                         "restricted": bool(entry.get("restricted", False))})
+        result["rows"] = rows
+        result["banana"] = {"synced_at": str(banana.get("synced_at") or "尚未同步"),
+                            "remote_last_updated": str(banana.get("remote_last_updated") or "未知"),
+                            "readonly": True}
+        return result
 
     def _banana_entries(self) -> tuple[Dict[str, Any], Dict[str, Any]]:
         banana = _read(self.data.banana_file, {"schema_version": 1, "prompts": {}})
@@ -270,14 +304,17 @@ class DrawerWebUI:
         if kind == "history":
             return self._history().detail(record_id)
         with self.data.lock, self.keys.lock:
-            if kind == "banana":
-                _, entries = self._banana_entries()
-                if record_id not in entries:
+            if kind in ("gallery", "banana"):
+                if kind == "gallery":
+                    entry = self.data.gallery.get(record_id)
+                    alias = record_id
+                else:
+                    entry = self._banana_entries()[1].get(record_id)
+                    alias = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True).get(record_id)
+                if not entry or not alias:
                     raise ValueError("词条已更新或不存在，请刷新词库列表。")
-                entry = entries[record_id]
-                alias = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True)[record_id]
                 content = entry["content"]
-                minimum_images = minimum_reference_images(content)
+                minimum_images = entry["refs"] if kind == "gallery" else minimum_reference_images(content)
                 prefix = "/多图+" if minimum_images > 1 else "/+"
                 result = {"id": record_id, "readonly": True,
                           "payload": {"text": content, "source_title": entry.get("source_title") or record_id,
@@ -322,12 +359,16 @@ class DrawerWebUI:
             raise
 
     def set_prompt_enabled(self, kind: str, record_id: str, version: str, enabled: bool) -> Dict[str, Any]:
-        if kind not in ("prompts", "banana") or type(enabled) is not bool:
+        if kind not in ("prompts", "banana", "gallery") or type(enabled) is not bool:
             raise ValueError("请选择提示词及有效的启用状态。")
         with self.data.lock, self.keys.lock:
             data, _ = self._snapshot()
-            entries = self._banana_entries()[1] if kind == "banana" else data.get("prompts", {})
-            if record_id not in entries or _version(kind, entries[record_id]) != version:
+            if kind == "gallery":
+                entry = self.data.gallery.get(record_id)
+            else:
+                entries = self._banana_entries()[1] if kind == "banana" else data.get("prompts", {})
+                entry = entries.get(record_id)
+            if entry is None or _version(kind, entry) != version:
                 raise ValueError("词条已修改或删除，请刷新后重试。")
             disabled = data.setdefault(f"disabled_{kind}", {})
             if enabled:

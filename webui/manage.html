@@ -109,8 +109,12 @@
   .toolbar {
     margin-bottom: 16px;
   }
+  #prompt-type {
+    width: 120px;
+    cursor: pointer;
+  }
   #prompt-status {
-    width: 124px;
+    width: 132px;
     margin-right: auto;
     cursor: pointer;
   }
@@ -375,7 +379,7 @@
       width: 100%;
       flex-basis: 100%;
     }
-    #prompt-status {
+    #prompt-type, #prompt-status {
       flex: 1;
       min-width: 0;
     }
@@ -487,7 +491,7 @@
     .stats-table .record-name { font-size: 16px; font-weight: 600; }
     .stats-table td:last-child::before { content: "未成功原因　"; color: var(--maibot-muted); }
   }
-  .banana-progress {
+  .library-progress {
     margin-bottom: 16px;
     padding: 12px 16px;
     background: var(--maibot-soft);
@@ -628,6 +632,9 @@
     <button class="maibot-button" data-kind="banana">
       大香蕉词库 <span class="count" id="count-banana">—</span>
     </button>
+    <button class="maibot-button" data-kind="gallery">
+      提示词画廊 <span class="count" id="count-gallery">—</span>
+    </button>
     <button class="maibot-button" data-kind="history">
       绘图记录 <span class="count" id="count-history">—</span>
     </button>
@@ -673,6 +680,12 @@
         搜索
       </button>
     </form>
+    <select class="maibot-select" id="prompt-type" aria-label="参考图类型" hidden>
+      <option value="all">全部类型</option>
+      <option value="text">文生图</option>
+      <option value="single">单图</option>
+      <option value="multi">多图</option>
+    </select>
     <select class="maibot-select" id="prompt-status" aria-label="提示词状态" hidden>
       <option value="all">全部状态</option>
       <option value="enabled">已启用</option>
@@ -693,14 +706,14 @@
     </button>
     <button
       class="maibot-button maibot-button-primary"
-      id="update-banana"
+      id="update-library"
       hidden
     >
       更新词库
     </button>
   </div>
-  <p id="banana-meta" class="muted" style="margin-bottom: 16px" hidden></p>
-  <p id="banana-progress" class="banana-progress" role="status" hidden></p>
+  <p id="library-meta" class="muted" style="margin-bottom: 16px" hidden></p>
+  <p id="library-progress" class="library-progress" role="status" hidden></p>
   <p id="history-hint" class="muted" style="margin-bottom: 16px" hidden>
     从启用此功能后开始记录图片生成，保留最近 1000 条已结束记录。点击刷新查看进展，详情含渠道尝试与结果缩略图。
   </p>
@@ -795,6 +808,7 @@
       prompts: "提示词",
       keys: "Key",
       banana: "大香蕉词库",
+      gallery: "提示词画廊",
       history: "绘图记录",
       statistics: "渠道统计",
     };
@@ -811,9 +825,9 @@
       toastTimer,
       discardResolve,
       returnFocus,
-      bananaRunning = false,
-      bananaJob = "",
-      bananaTimer;
+      libraryRunning = false,
+      libraryJob = "",
+      libraryTimer;
 
     const keyPanels = new Map();
     const testStates = new Map();
@@ -833,12 +847,13 @@
         .forEach((button) => (button.disabled = value));
       $("fieldset").disabled = value;
       $("prompt-status").disabled = value;
+      $("prompt-type").disabled = value;
       $("history-status").disabled = value;
       $("table-wrap").setAttribute("aria-busy", String(value));
       if (!value) {
         $("prev").disabled = page <= 1;
         $("next").disabled = page >= pages;
-        $("update-banana").disabled = bananaRunning;
+        $("update-library").disabled = libraryRunning;
         document
           .querySelectorAll('[data-page-disabled="true"]')
           .forEach((button) => (button.disabled = true));
@@ -905,6 +920,7 @@
           media_type: nextMedia,
           status: nextStatus,
           prompt_status: $("prompt-status").value,
+          prompt_type: nextKind === kind && ["banana", "gallery"].includes(kind) ? $("prompt-type").value : "all",
           period: nextPeriod,
         });
       } catch (error) {
@@ -926,7 +942,7 @@
         const result = kind === "statistics"
           ? await call("query", "statistics", { period })
           : await call("query", "list", { kind, search, page, media_type: mediaType, status: historyStatus,
-              prompt_status: $("prompt-status").value });
+              prompt_status: $("prompt-status").value, prompt_type: $("prompt-type").value });
         Object.entries(result.counts).forEach(
           ([name, count]) => { if ($("count-" + name)) $("count-" + name).textContent = count; },
         );
@@ -941,11 +957,12 @@
         $("page-info").textContent = `${page} / ${pages}`;
         renderRows(result.rows);
         renderUnassigned(mediaType === "all" ? result.unassigned : null);
-        if (kind === "banana") {
-          $("banana-meta").textContent =
-            `内容只读，可单独禁用 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
-          const state = await call("query", "banana_status", {});
-          watchBanana(state);
+        if (["banana", "gallery"].includes(kind)) {
+          $("library-meta").textContent = kind === "gallery"
+            ? `/随机文生图 只抽文生图，/随机 只抽单图。多图不参与随机。最近导入时间 ${result.gallery.synced_at ? formatTime(result.gallery.synced_at) : "尚未导入"}`
+            : `内容只读，可单独禁用 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
+          const state = await call("query", `${kind}_status`, {});
+          watchLibrary(state);
           if (state.status === "error") showError(new Error(state.message));
         }
       } catch (error) {
@@ -1029,7 +1046,7 @@
           ? ["时间 / 来源", "提示词 / 渠道", "结果 / 耗时", "操作"]
           : kind === "channels"
           ? ["渠道 / API 地址", "模型 / 协议", "状态", "操作"]
-          : kind === "banana"
+          : ["banana", "gallery"].includes(kind)
             ? ["名称 / 分类", "内容预览", "参考图 / 标记", "操作"]
             : ["名称", "内容预览", "参考图 / 长度", "操作"];
       $("columns").replaceChildren(
@@ -1050,8 +1067,11 @@
               ? "没有匹配记录，请调整搜索条件。"
               : kind === "history"
                 ? (historyStatus === "all" ? "暂无绘图记录，发起一次绘图后可在这里查看。" : "暂无此状态的绘图记录。")
-              : ["prompts", "banana"].includes(kind) && $("prompt-status").value !== "all"
+              : ["banana", "gallery"].includes(kind) && ($("prompt-type").value !== "all" || $("prompt-status").value !== "all")
+                ? "没有符合条件的词条，请调整类型或状态。"
+              : kind === "prompts" && $("prompt-status").value !== "all"
                 ? ($("prompt-status").value === "disabled" ? "暂无已禁用的提示词。" : "暂无已启用的提示词。")
+              : kind === "gallery" ? "点击“更新画廊”获取提示词。"
               : kind === "banana"
                 ? "暂无大香蕉词库，点击“更新词库”获取。"
                 : `暂无${labels[kind]}，点击“添加${labels[kind]}”开始。`,
@@ -1097,7 +1117,7 @@
             ),
           );
         } else if (kind !== "history") {
-          if (kind === "banana")
+          if (["banana", "gallery"].includes(kind))
             cells[0].append(text("div", record.section_title, "subline"));
           cells[0].append(text("span", record.enabled ? "已启用" : "已禁用",
             "badge" + (record.enabled ? " on" : "")));
@@ -1105,19 +1125,20 @@
           cells[2].append(
             text("div", referenceLabel(record.minimum_reference_images)),
           );
-          if (kind === "banana")
+          if (["banana", "gallery"].includes(kind))
             cells[2].append(
               text("div", record.restricted ? "限制级" : "普通", "subline"),
             );
+          if (record.ready === false) cells[2].append(text("div", "模板 · 不参与随机", "subline"));
           cells[2].append(text("div", `${record.length} 字符`, "subline"));
         }
         const actions = document.createElement("div");
         actions.className = "row-actions";
         if (kind === "history")
           actions.append(button("查看详情", () => openEditor(record, "history")));
-        else if (kind === "banana")
+        else if (["banana", "gallery"].includes(kind))
           actions.append(
-            button("查看全文", () => openEditor(record, "banana")),
+            button("查看全文", () => openEditor(record, kind)),
           );
         else
           actions.append(
@@ -1128,7 +1149,7 @@
               runAction("delete", record),
             ),
           );
-        if (kind === "prompts" || kind === "banana")
+        if (kind === "prompts" || ["banana", "gallery"].includes(kind))
           actions.prepend(button(record.enabled ? "禁用" : "启用", () =>
             runAction("set_prompt_enabled", record),
           ));
@@ -1356,7 +1377,8 @@
     }
     function referenceLabel(minimum) {
       if (minimum == null) return "—";
-      return minimum > 1 ? `至少 ${minimum} 张参考图` : "单图候选";
+      if (minimum === 0) return "文生图";
+      return minimum > 1 ? `多图 · 至少 ${minimum} 张` : "单图";
     }
     function formatTime(value) {
       if (!value) return "—";
@@ -1369,7 +1391,7 @@
     function sourceLabel(value) {
       return { channel_test: "渠道测试", gemini_generate_image: "自然语言绘图", gemini_selfie: "人设自拍", gemini_autonomous_draw: "聊天状态照",
         gemini_custom_draw: "指令绘图", gemini_text_draw: "文生图", gemini_universal_prompt: "词库绘图",
-        gemini_multi_image_draw: "多图绘图", gemini_random_draw: "随机绘图" }[value] || value;
+        gemini_multi_image_draw: "多图绘图", gemini_random_draw: "随机绘图", gemini_random_text_draw: "随机文生图" }[value] || value;
     }
     function deliveryLabel(record) {
       if (record.source === "channel_test") return "仅测试，不发送";
@@ -1542,7 +1564,7 @@
       editKind = kind,
       presetChannel = "",
     ) {
-      if (busy || (["banana", "history"].includes(editKind) && !record) || !(await mayDiscard()))
+      if (busy || (["gallery", "banana", "history"].includes(editKind) && !record) || !(await mayDiscard()))
         return;
       returnFocus = document.activeElement;
       setBusy(true);
@@ -1573,8 +1595,8 @@
           historyFields(data);
           $("editor").showModal();
           return;
-        } else if (editKind === "banana") {
-          $("editor-title").textContent = "查看大香蕉提示词";
+        } else if (["banana", "gallery"].includes(editKind)) {
+          $("editor-title").textContent = "查看" + labels[editKind];
           field("source_title", "提示词名称", data.source_title, {
             readonly: true,
             wide: true,
@@ -1843,29 +1865,29 @@
       )
         dismiss();
     });
-    function watchBanana(state) {
-      clearTimeout(bananaTimer);
-      bananaJob = state.job_id;
-      bananaRunning = state.status === "running";
-      $("update-banana").textContent = bananaRunning ? "更新中…" : "更新词库";
-      $("update-banana").disabled = busy || bananaRunning;
-      $("banana-progress").hidden = !bananaRunning;
-      $("banana-progress").textContent = bananaRunning
-        ? "正在从云端更新词库，可以继续查看现有词条。"
+    function watchLibrary(state) {
+      clearTimeout(libraryTimer);
+      libraryJob = state.job_id;
+      libraryRunning = state.status === "running";
+      $("update-library").textContent = libraryRunning ? "更新中…" : (kind === "gallery" ? "更新画廊" : "更新词库");
+      $("update-library").disabled = busy || libraryRunning;
+      $("library-progress").hidden = !libraryRunning;
+      $("library-progress").textContent = libraryRunning
+        ? (state.message || "正在从云端更新词库，可以继续查看现有词条。")
         : "";
-      if (bananaRunning) bananaTimer = setTimeout(pollBanana, 3000);
+      if (libraryRunning) libraryTimer = setTimeout(pollLibrary, 3000);
     }
-    async function pollBanana() {
+    async function pollLibrary() {
       if (busy) {
-        bananaTimer = setTimeout(pollBanana, 3000);
+        libraryTimer = setTimeout(pollLibrary, 3000);
         return;
       }
       try {
-        const state = await call("query", "banana_status", {
-          job_id: bananaJob,
+        const state = await call("query", `${kind}_status`, {
+          job_id: libraryJob,
         });
-        watchBanana(state);
-        if (!bananaRunning) {
+        watchLibrary(state);
+        if (!libraryRunning) {
           if (state.status === "success") toast(state.message);
           else if (state.status === "error")
             showError(new Error(state.message));
@@ -1874,23 +1896,23 @@
           if (state.status === "error") showError(new Error(state.message));
         }
       } catch (error) {
-        watchBanana({ status: "error", job_id: bananaJob });
+        watchLibrary({ status: "error", job_id: libraryJob });
         showError(error);
       }
     }
-    $("update-banana").onclick = async () => {
-      if (busy || bananaRunning) return;
+    $("update-library").onclick = async () => {
+      if (busy || libraryRunning) return;
       setBusy(true);
       $("error").hidden = true;
       try {
-        watchBanana(await call("action", "update_banana", {}));
+        watchLibrary(await call("action", `update_${kind}`, {}));
       } catch (error) {
         showError(error);
       } finally {
         setBusy(false);
       }
     };
-    addEventListener("pagehide", () => clearTimeout(bananaTimer));
+    addEventListener("pagehide", () => clearTimeout(libraryTimer));
     $("add").onclick = () => openEditor();
     $("refresh").onclick = load;
     $("retry").onclick = load;
@@ -1924,12 +1946,12 @@
     document.querySelectorAll("[data-period]").forEach((button) => {
       button.onclick = () => navigate("statistics", "", 1, mediaType, historyStatus, button.dataset.period);
     });
-    $("prompt-status").onchange = () => navigate(kind, $("search").value.trim(), 1);
+    $("prompt-type").onchange = $("prompt-status").onchange = () => navigate(kind, $("search").value.trim(), 1);
     $("history-status").onchange = () => navigate("history", search, 1, mediaType, $("history-status").value);
     window.maibot.ready
       .then(() => {
         const state = window.maibot.page.state || {};
-        kind = ["prompts", "banana", "history", "statistics"].includes(state.kind)
+        kind = ["prompts", "gallery", "banana", "history", "statistics"].includes(state.kind)
           ? state.kind
           : "channels";
         period = ["7d", "30d"].includes(state.period) ? state.period : "24h";
@@ -1940,8 +1962,11 @@
         mediaType = ["image", "video"].includes(state.media_type) ? state.media_type : "all";
         historyStatus = ["running", "success", "failed", "cancelled", "interrupted"].includes(state.status) ? state.status : "all";
         $("history-status").value = historyStatus;
+        $("prompt-type").hidden = !["banana", "gallery"].includes(kind);
+        $("prompt-type").value = !$("prompt-type").hidden && ["text", "single", "multi"].includes(state.prompt_type)
+          ? state.prompt_type : "all";
         $("prompt-status").value = ["enabled", "disabled"].includes(state.prompt_status) ? state.prompt_status : "all";
-        $("prompt-status").hidden = !["prompts", "banana"].includes(kind);
+        $("prompt-status").hidden = !["prompts", "gallery", "banana"].includes(kind);
         $("history-filter").hidden = kind !== "history";
         $("history-hint").hidden = kind !== "history";
         $("channel-filter").hidden = kind !== "channels";
@@ -1954,7 +1979,7 @@
         $("search").placeholder =
           kind === "history"
             ? "搜索提示词、渠道、模型、用户或失败原因"
-            : kind === "banana"
+            : ["banana", "gallery"].includes(kind)
             ? "搜索词条名称、分类或全文"
             : kind === "prompts"
               ? "搜索提示词名称或内容"
@@ -1962,9 +1987,9 @@
                 ? "搜索所属渠道或状态"
                 : "搜索名称、模型或地址";
         $("add").textContent = "添加" + labels[kind];
-        $("add").hidden = ["banana", "history", "statistics"].includes(kind);
-        $("update-banana").hidden = kind !== "banana";
-        $("banana-meta").hidden = kind !== "banana";
+        $("add").hidden = ["gallery", "banana", "history", "statistics"].includes(kind);
+        $("update-library").hidden = !["banana", "gallery"].includes(kind);
+        $("library-meta").hidden = !["banana", "gallery"].includes(kind);
         document
           .querySelectorAll("[data-kind]")
           .forEach((button) =>

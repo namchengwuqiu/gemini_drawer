@@ -479,6 +479,7 @@ async def test_random_draw_skips_multi_image_presets(wire, monkeypatch, tmp_path
     from gemini_drawer.plugin import CompatMessage
 
     manager = DataManager(tmp_path / "data.json")
+    manager.add_prompt("纯文字", "日落时分的山谷")
     manager.add_prompt("本地合影", "用两张参考图中的角色合影")
     manager.save_banana_data({"prompts": {"大香蕉/动漫 SFW/三人比心": "图一、图二、图三的角色一起比心"}})
     if has_single_image_preset:
@@ -668,3 +669,34 @@ async def test_unconfirmed_start_notice_does_not_recall(wire, receipt):
     cmd.plugin = type("Tracker", (), {"track_background_task": staticmethod(pytest.fail)})()
     await cmd.execute()
     assert not cmd.ctx.api_calls
+
+
+@pytest.mark.parametrize("text", ["/随机文生图", "/文生图随机"])
+async def test_random_text_only_ignores_all_images(wire, monkeypatch, tmp_path, text):
+    import json
+    import re
+    from gemini_drawer.commands import draw_commands
+    from gemini_drawer.core.managers import DataManager
+    from gemini_drawer.plugin import CompatMessage
+
+    manager = DataManager(tmp_path / "data.json")
+    manager.add_prompt("人物", "将图一人物变为动画风格")
+    manager.add_prompt("合影", "合并两张参考图")
+    manager.save_banana_data({"prompts": {"隐藏": {"content": "星空", "restricted": True}}})
+    monkeypatch.setattr(draw_commands, "data_manager", manager)
+    cmd = make_cmd(draw_commands.RandomTextDrawCommand)
+    assert re.search(cmd.command_pattern, text)
+    assert not re.search(draw_commands.RandomPromptDrawCommand.command_pattern, text)
+    cmd.message = CompatMessage({
+        "session_id": "stream-1", "user_id": "456", "reply_to": "123",
+        "raw_message": [{"type": "text", "data": text}, {"type": "image", "data": PNG_B64}],
+    })
+    cmd.get_source_image_bytes = AsyncMock(side_effect=AssertionError("不应取图"))
+    assert await cmd.execute() == (True, "无文生图预设", True)
+    assert wire["requests"] == []
+    manager.add_prompt("风景", "山谷里的日出")
+    assert await cmd.execute() == (True, "绘图成功", True)
+    assert cmd.get_image_caption() == "风景"
+    cmd.get_source_image_bytes.assert_not_awaited()
+    parts = json.loads(wire["requests"][0].content)["contents"][0]["parts"]
+    assert parts == [{"text": "山谷里的日出"}]

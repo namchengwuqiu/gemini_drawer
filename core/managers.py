@@ -28,6 +28,7 @@ DataManager (配置数据管理器):
     - data_manager: DataManager 的单例实例
 """
 import json
+import random
 from collections import Counter
 from datetime import datetime
 from functools import wraps
@@ -35,6 +36,8 @@ from pathlib import Path
 from threading import RLock
 from typing import List, Tuple, Optional, Dict, Any
 from .host_bridge import get_plugin_logger
+from .gallery import Gallery
+from .prompt_references import minimum_reference_images
 
 logger = get_plugin_logger("plugin.gemini_drawer.managers")
 
@@ -117,7 +120,7 @@ def _normalize_data_config(raw: Any) -> Dict[str, Any]:
     """校验 data.json 顶层结构；结构非法时抛 ValueError。"""
     if not isinstance(raw, dict):
         raise ValueError("顶层必须是 JSON 对象")
-    for field in ("prompts", "channels", "disabled_prompts", "disabled_banana"):
+    for field in ("prompts", "channels", "disabled_prompts", "disabled_banana", "disabled_gallery"):
         value = raw.get(field, {})
         if not isinstance(value, dict):
             raise ValueError(f"{field} 字段必须是对象")
@@ -314,6 +317,7 @@ class DataManager:
         self.plugin_dir = Path(__file__).parent.parent
         self.data_dir = data_file_path.parent if data_file_path is not None else None
         self.data_file = data_file_path
+        self.gallery = Gallery(self.data_dir) if self.data_dir is not None else None
         self.banana_file = self.data_dir / "banana_prompts.json" if self.data_dir is not None else None
         #: 最近一次读取失败的原因；非 None 时拒绝覆盖写入，直到文件恢复
         self._load_error: Optional[str] = None
@@ -545,15 +549,51 @@ class DataManager:
                 aliases[name] = alias
         return aliases
 
+    def preset_references(self, name: str, content: str) -> int:
+        # 修图编辑类即使正文省略“原图”，导入时也会标为至少一张。
+        if name.startswith("画廊"):
+            entry = self.gallery.get(name)
+            if entry and entry["content"] == content:
+                return entry["refs"]
+        return minimum_reference_images(content)
+
+    def random_preset(self, refs: int, *, include_banana: bool, include_gallery: bool,
+                      show_restricted: bool) -> Optional[Tuple[str, str]]:
+        """只为已有小词库推断张数。画廊使用导入时建立的索引，避免每次读数十 MB。"""
+        with self.lock:
+            prompts = self.get_effective_prompts(include_banana, show_restricted, short_names=True)
+            disabled = set(self.data.get("disabled_gallery", {})) | set(self.data.get("prompts", {}))
+        names = [name for name, text in prompts.items()
+                 if isinstance(text, str) and text.strip() and minimum_reference_images(text) == refs]
+        if include_gallery:
+            names.extend(name for name in self.gallery.candidates(refs, show_restricted)
+                         if name not in disabled and name not in prompts)
+        if not names:
+            return None
+        name = random.choice(names)
+        if name in prompts:
+            return name, prompts[name]
+        entry = self.gallery.get(name)
+        if entry and entry["refs"] == refs and entry["ready"] and (show_restricted or not entry["restricted"]):
+            return name, entry["content"]
+        return None
+
     @_serialized()
     def get_prompt_matches(
         self, name: str, include_banana: bool = True, show_restricted: bool = False,
+        *, include_gallery: bool = True,
     ) -> Dict[str, str]:
         """完整名称优先，其次解析短名称；未编号的重名标题返回所有候选。"""
         prompts, banana_names = self._effective_prompt_catalog(include_banana, show_restricted)
         if name in prompts:
             return {name: prompts[name]}
-        if not include_banana or name in self.data.get("disabled_prompts", {}) or name in self.data.get("disabled_banana", {}):
+        if name in self.data.get("disabled_prompts", {}) or name in self.data.get("disabled_banana", {}):
+            return {}
+        if include_gallery and name.startswith("画廊") and name not in self.data.get("disabled_gallery", {}):
+            entry = self.gallery.get(name)
+            if entry and (show_restricted or not entry["restricted"]):
+                return {name: entry["content"]}
+        if not include_banana:
             return {}
         aliases = self.get_banana_prompt_aliases(show_restricted)
         for original, alias in aliases.items():

@@ -20,7 +20,7 @@
             "kind": {
               "type": "string",
               "required": true,
-              "choices": ["channels", "prompts", "keys", "banana", "history"]
+              "choices": ["channels", "prompts", "keys", "banana", "gallery", "history"]
             },
             "search": {
               "type": "string",
@@ -41,6 +41,10 @@
             "unassigned": {
               "type": "boolean"
             },
+            "prompt_type": {
+              "type": "string",
+              "choices": ["all", "text", "single", "multi"]
+            },
             "prompt_status": {
               "type": "string",
               "choices": ["all", "enabled", "disabled"]
@@ -58,7 +62,7 @@
             "kind": {
               "type": "string",
               "required": true,
-              "choices": ["channels", "prompts", "keys", "banana", "history"]
+              "choices": ["channels", "prompts", "keys", "banana", "gallery", "history"]
             },
             "record_id": {
               "type": "string",
@@ -102,6 +106,16 @@
               "max_length": 64
             }
           }
+        },
+        "gallery_status": {
+          "api": "drawer_gallery_update_status",
+          "version": "1",
+          "parameters": {
+            "job_id": {
+              "type": "string",
+              "max_length": 64
+            }
+          }
         }
       },
       "actions": {
@@ -135,7 +149,7 @@
           "api": "drawer_set_prompt_enabled",
           "version": "1",
           "parameters": {
-            "kind": {"type": "string", "required": true, "choices": ["prompts", "banana"]},
+            "kind": {"type": "string", "required": true, "choices": ["prompts", "banana", "gallery"]},
             "record_id": {"type": "string", "required": true, "max_length": 1024},
             "version": {"type": "string", "required": true, "max_length": 64},
             "enabled": {"type": "boolean", "required": true}
@@ -210,6 +224,11 @@
         },
         "update_banana": {
           "api": "drawer_update_banana",
+          "version": "1",
+          "parameters": {}
+        },
+        "update_gallery": {
+          "api": "drawer_update_gallery",
           "version": "1",
           "parameters": {}
         }

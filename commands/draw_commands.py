@@ -29,7 +29,6 @@ MultiImageDrawCommand (/多图):
 每个命令通过重写 get_prompt() 方法来定义如何解析用户输入并生成提示词。
 """
 import asyncio
-import random
 import re
 from typing import Tuple, Optional
 from .base_commands import BaseDrawCommand, BaseMultiImageDrawCommand, BaseVideoCommand
@@ -41,7 +40,7 @@ from ..utils import logger
 #: 新增绘图命令时必须同步维护这里（tests/test_actions_prefixes.py 有回归约束）。
 DRAW_COMMAND_PREFIXES: Tuple[str, ...] = (
     "/绘图", "＃绘图", "/多图", "/bnn", "/+",
-    "/随机", "/随机绘图", "/图生视频", "/文生视频",
+    "/随机", "/随机绘图", "/随机文生图", "/文生图随机", "/图生视频", "/文生视频",
 )
 
 class CustomDrawCommand(BaseDrawCommand):
@@ -101,8 +100,9 @@ class UniversalPromptCommand(BaseDrawCommand):
             return False, None, False
         
         cmd_name = match.group(1).strip()
-        prompts = data_manager.get_prompt_matches(
-            cmd_name,
+        prompts = await asyncio.to_thread(
+            data_manager.get_prompt_matches, cmd_name,
+            include_gallery=self.get_config("behavior.enable_gallery_prompts", True),
             include_banana=self.get_config("behavior.enable_banana_prompts", True),
             show_restricted=self.get_config("behavior.show_restricted", False),
         )
@@ -119,6 +119,8 @@ class UniversalPromptCommand(BaseDrawCommand):
             return True, "提示词同名，请选择编号", True
             
         cmd_name, self.current_prompt_content = next(iter(prompts.items()))
+        refs = await asyncio.to_thread(data_manager.preset_references, cmd_name, self.current_prompt_content)
+        self.allow_text_only = refs == 0
         logger.info("[Universal] 找到提示词，准备执行。")
         return await super().execute()
 
@@ -152,8 +154,9 @@ class MultiImageDrawCommand(BaseMultiImageDrawCommand):
                 await self.send_text("❌ 请输入预设名称！\n例如：`/多图+预设名称`，需配合至少2张图片使用。")
                 return None
 
-            prompts = data_manager.get_prompt_matches(
-                cmd_name,
+            prompts = await asyncio.to_thread(
+                data_manager.get_prompt_matches, cmd_name,
+                include_gallery=self.get_config("behavior.enable_gallery_prompts", True),
                 include_banana=self.get_config("behavior.enable_banana_prompts", True),
                 show_restricted=self.get_config("behavior.show_restricted", False),
             )
@@ -196,30 +199,20 @@ class RandomPromptDrawCommand(BaseDrawCommand):
         self.selected_prompt_content = None
 
     async def execute(self) -> Tuple[bool, Optional[str], bool]:
-        prompts = await asyncio.to_thread(
-            data_manager.get_effective_prompts,
+        selection = await asyncio.to_thread(
+            data_manager.random_preset, 0 if self.allow_text_only else 1,
+            include_gallery=self.get_config("behavior.enable_gallery_prompts", True),
             include_banana=self.get_config("behavior.enable_banana_prompts", True),
             show_restricted=self.get_config("behavior.show_restricted", False),
-            short_names=True,
         )
-        
-        if not prompts:
-            await self.send_text("❌ 当前没有任何预设提示词！\n请先使用 `/添加提示词` 添加。")
-            return True, "无预设", True
-        
-        # 首次使用时要扫描整套词库，放到线程里避免阻塞其他命令。
-        eligible = await asyncio.to_thread(
-            lambda: [(name, prompt) for name, prompt in prompts.items()
-                     if isinstance(prompt, str) and prompt.strip() and minimum_reference_images(prompt) == 1]
-        )
-        if not eligible:
-            await self.send_text("❌ 当前没有可用于单图随机绘图的预设。多图预设请用 `/多图+名称`，并附上参考图。")
+        if not selection:
+            if self.allow_text_only:
+                await self.send_text("❌ 当前没有可随机使用的文生图预设。可用 /绘图 加描述直接生成。")
+                return True, "无文生图预设", True
+            await self.send_text("❌ 当前没有单图预设。文生图请用 /随机文生图，多图请用 /多图+名称 并附上参考图。")
             return True, "无单图预设", True
 
-        self.selected_prompt_name, self.selected_prompt_content = random.choice(eligible)
-        
-        logger.info("[Random] 已选中提示词")
-        
+        self.selected_prompt_name, self.selected_prompt_content = selection
         return await super().execute()
 
     async def get_prompt(self) -> Optional[str]:
@@ -227,6 +220,17 @@ class RandomPromptDrawCommand(BaseDrawCommand):
 
     def get_image_caption(self) -> Optional[str]:
         return self.selected_prompt_name
+
+
+class RandomTextDrawCommand(RandomPromptDrawCommand):
+    command_name: str = "gemini_random_text_draw"
+    command_description: str = "随机文生图：只抽取无需参考图的预设，忽略附图、回复和头像"
+    command_pattern: str = r".*(?:^|[\s\]])/(?:随机文生图|文生图随机)(?:$|\s|\[).*"
+    allow_text_only: bool = True
+
+    async def collect_images(self) -> list[bytes]:
+        # allow_text_only 仅关闭头像兜底；本命令连引用图片和 @ 头像也不读取。
+        return []
 
 
 class VideoGenerateCommand(BaseVideoCommand):

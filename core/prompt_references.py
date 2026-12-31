@@ -1,4 +1,4 @@
-"""从提示词正文识别明确的多张参考图要求。"""
+"""从提示词正文识别文生图、单图和多图要求。"""
 
 import re
 from functools import lru_cache
@@ -51,11 +51,33 @@ def _number_value(number: str) -> int:
     return _NUMBER_VALUES[number]
 
 
+# 参考图 / 身份保持等信号。避免把普通的“参考某风格”当成输入图片。
+_SOURCE = re.compile(
+    r"参考(?:图|照|人物|角色|人脸|素材|原型)|參考(?:圖|照)|上传|上傳|原图|原照|原片|原始(?:图|照)"
+    r"|参考\s*(?:第?一张|这张|所给|所附)?\s*(?:图|照片)|(?:图|照片)\s*[ab](?![a-z])"
+    r"|(?:这|该|此)张?(?:角色|人物|肖像|人像|插画|插图)|(?:图像|图片|照片)(?:角色|人物|主体)"
+    r"|(?:修改|编辑|重绘|重画|处理|转换)(?:这张|当前)?(?:图像|图片|照片)|제공한 이미지|添付画像|画像の人物"
+    r"|如图所示|原人物|原角色|同一张脸|附上的|面部参考|人脸参考|照片中|照片里|这张图|以图为|看图"
+    r"|reference[_ -]?(?:image|photo|face|[0-9])|(?:face|image|photo|upload)_reference|\breferences?\s*[\"']?\s*:"
+    r"|(?:输入|源|所附|附件|示例|底|附|样|来|给定)(?:图|照)|提供的.{0,8}(?:图|照|人物|角色)"
+    r"|(?:这|该|此|上|下)张?(?:图片|照片|图像)|这[幅个名位](?:图|角色|人物|人|女孩|男生|女生)"
+    r"|(?:图|图片|照片|图像|相片)(?:中|里|上|中的)|(?:把|将|根据|基于|按照|针对)(?:此|该|这)?(?:图|照片)"
+    r"|(?:保持|保留|还原|锁定|匹配|沿用|提取|替换|换掉|不改变|不要改变).{0,12}(?:面部|人脸|五官|脸部|长相|身份|原有|原本|原貌|特征)"
+    r"|(?:人物|角色|脸部|五官|人脸|身份)(?:完全|严格)?(?:不变|一致性|锁定)|图生图|换脸|本人照片|我的照片"
+    r"|\b(?:uploaded|attached|provided|supplied|reference|input|source|original|given|this|my|your)"
+    r"[ _-]+(?:[a-z]+[ _-]+){0,3}(?:images?|photos?|photographs?|pictures?|selfies?|portraits?|references?)\b"
+    r"|\b(?:of|from|in|using|based on) the (?:image|photo|picture|illustration|(?:game )?screenshot)\b"
+    r"|\b(?:image|photo|face|identity)[ _-]+(?:reference|lock|input)|\b(?:from|in|as|use|using) (?:the )?reference\b"
+    r"|\b(?:preserve|maintain|keep|match|same) .{0,36}?(?:face|identity|likeness|facial features)"
+    r"|\b(?:convert|transform|turn|restyle|edit) (?:this|the|my|an? )"
+)
+
+
 @lru_cache(maxsize=4096)
 def minimum_reference_images(prompt: str) -> int:
-    """返回正文能推断出的最少张数。没有多图依据时按单图绘图处理。"""
+    """按正文估算输入张数，无明显参考图要求时返回 0。"""
     text = normalize("NFKC", prompt).lower()
-    minimum = 1
+    minimum = 0
     for match in _INDEXED_IMAGES.finditer(text):
         if labels := match["label"]:
             for number in _NUMBER_TOKEN.findall(labels):
@@ -64,4 +86,4 @@ def minimum_reference_images(prompt: str) -> int:
             minimum = max(minimum, _number_value(match[match.lastgroup]))
     for match in _COUNTED_IMAGES.finditer(text):
         minimum = max(minimum, _number_value(match[match.lastgroup]))
-    return minimum
+    return minimum or int(bool(_SOURCE.search(text)))

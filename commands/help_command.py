@@ -52,6 +52,7 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         user_text += "▪️ /bnn {prompt}: 使用你的自定义prompt进行绘图\n"
         user_text += "▪️ /多图 {prompt}: 多图生图，需配合至少2张图片使用\n"
         user_text += "▪️ /多图+{预设名称}: 仅调用识别为多图的预设，需配合至少2张图片使用\n"
+        user_text += "▪️ /随机文生图 或 /文生图随机: 随机抽取纯文本预设，不读取头像、附图或回复图片\n"
         user_text += "▪️ /随机 或 /随机绘图: 随机抽取单图预设，跳过明确需要多张参考图的词条\n"
         user_text += "▪️ /图生视频 {描述词}: 图生视频，需配合图片使用\n"
         user_text += "▪️ /文生视频 {描述词}: 文生视频，只需文字描述\n\n"
@@ -59,7 +60,10 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         user_text += "1. 回复图片 + 指令\n"
         user_text += "2. @用户 + 指令\n"
         user_text += "3. 发送图片 + 指令\n"
-        user_text += "4. 直接发送指令 (使用自己头像)"
+        user_text += "4. 单图预设未附图时使用自己头像"
+
+        if self.get_config("behavior.enable_gallery_prompts", True):
+            user_text += "\n\n【提示词画廊】在管理页查编号，使用 /+画廊059 或 /多图+画廊编号"
 
         if banana_enabled:
             user_text += "\n\n【大香蕉扩展词库】\n"
