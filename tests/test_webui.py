@@ -665,3 +665,59 @@ def test_local_prompt_detail_command(store, content, prefix):
     web, data, _, _ = store
     data.add_prompt("星空", content)
     assert web.detail("prompts", "星空")["payload"]["command"] == prefix + "星空"
+
+
+def test_local_classification_filter_before_paging(store):
+    web, data, _, _ = store
+    data.data["prompts"] = {f"日出{i}": f"山间清晨 {i}" for i in range(25)}
+    data.data["prompts"].update({"合影": "融合三张参考图", "夕阳": "海边"})
+    data.data["disabled_prompts"] = {"日出0": True}
+    data.save_data()
+    row = web.detail("prompts", "日出1")
+    web.set_prompt_type("prompts", "日出1", row["version"], "single")
+    page = web.list_records("prompts", "山间", page=2, prompt_status="enabled", prompt_type="text")
+    assert page["total"] == 23 and len(page["rows"]) == 3
+    assert web.list_records("prompts", prompt_status="disabled", prompt_type="text")["total"] == 1
+    single, = web.list_records("prompts", "日出", prompt_type="single")["rows"]
+    assert single["name"] == "日出1" and single["automatic_refs"] == 0 and single["manual_type"] == "single"
+    multi, = web.list_records("prompts", prompt_type="multi")["rows"]
+    assert multi["minimum_reference_images"] == 3 and multi["manual_type"] == "auto"
+    with pytest.raises(ValueError, match="类型"):
+        web.list_records("prompts", prompt_type="invalid")
+
+
+@pytest.mark.parametrize("delete_in_chat", [False, True])
+def test_local_manual_type_lifecycle(store, delete_in_chat):
+    web, data, _, _ = store
+    flags = dict(include_banana=True, include_gallery=True, show_restricted=False)
+
+    def current():
+        return web.detail("prompts", "头像")["version"]
+
+    original = current()
+    web.set_prompt_type("prompts", "头像", original, "single")
+    with pytest.raises(ValueError, match="刷新"):
+        web.set_prompt_type("prompts", "头像", original, "multi")
+    with pytest.raises(ValueError, match="其他操作"):
+        web.change("prompts", "delete", "头像", original, {})
+    assert data.random_preset(0, **flags) is None
+    assert data.random_preset(1, **flags) == ("头像", "人物头像")
+    assert data.local_prompt_references() == {"头像": 1}
+    web.set_prompt_enabled("prompts", "头像", current(), False)
+    assert not data.local_prompt_references() and not data.resolve_presets("头像")
+    assert data.random_preset(1, **flags) is None
+    web.change("prompts", "save", "头像", current(), {"text": "风景"})
+    web.set_prompt_enabled("prompts", "头像", current(), True)
+    assert DataManager(data.data_file).resolve_presets("头像") == {"头像": ("风景", 1)}
+    data.update_prompt("头像", "合并三张参考图")
+    assert web.detail("prompts", "头像")["payload"]["command"] == "/+头像"
+    web.set_prompt_type("prompts", "头像", current(), "auto")
+    assert data.local_prompt_references() == {"头像": 3}
+    web.set_prompt_type("prompts", "头像", current(), "single")
+    if delete_in_chat:
+        assert data.delete_prompt("头像")
+    else:
+        web.change("prompts", "delete", "头像", current(), {})
+    data.add_prompt("头像", "风景")
+    assert data.local_prompt_references() == {"头像": 0}
+    assert web.detail("prompts", "头像")["payload"]["manual_type"] == "auto"

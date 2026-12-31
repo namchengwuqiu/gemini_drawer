@@ -21,7 +21,7 @@ from maibot_sdk.compat.base import BaseCommand
 from ..config import PLUGIN_DISPLAY_NAME
 from ..core.host_bridge import get_plugin_logger
 from ..core.managers import data_manager
-from ..core.prompt_references import minimum_reference_images, preset_command
+from ..core.prompt_references import preset_command
 from .base_commands import CtxSendMixin
 
 logger = get_plugin_logger("plugin.gemini_drawer")
@@ -34,7 +34,7 @@ class HelpCommand(CtxSendMixin, BaseCommand):
     permission: str = "user"
 
     async def execute(self) -> Tuple[bool, Optional[str], bool]:
-        prompts_config = data_manager.get_prompts()
+        local_refs = data_manager.local_prompt_references()
         banana_enabled = self.get_config("behavior.enable_banana_prompts", True)
         banana_show_restricted = self.get_config("behavior.show_restricted", False)
         banana_prompts = data_manager.get_banana_prompts(show_restricted=banana_show_restricted) if banana_enabled else {}
@@ -75,12 +75,10 @@ class HelpCommand(CtxSendMixin, BaseCommand):
         else:
             user_text += "\n\n【大香蕉扩展词库】\n▪️ 当前未启用"
 
-        if prompts_config:
+        if local_refs:
             user_text += "\n\n【预设风格】\n"
-            sorted_prompts = sorted(prompts_config.keys())
             user_text += "\n".join(
-                f"▪️ {preset_command(name, minimum_reference_images(prompts_config[name]))}"
-                for name in sorted_prompts
+                f"▪️ {preset_command(name, refs)}" for name, refs in sorted(local_refs.items())
             )
 
         # 构建原生 send.forward 格式的消息列表

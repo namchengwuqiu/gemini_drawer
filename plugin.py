@@ -437,7 +437,7 @@ class GeminiDrawerPlugin(MaiBotPlugin):
         return await self._webui_call(self._webui.change, kind=kind, operation="save", record_id=record_id,
                                       version=version, payload=record)
 
-    @API("drawer_set_prompt_type", description="设置扩展词条的参考图类型或恢复自动识别", version="1")
+    @API("drawer_set_prompt_type", description="设置提示词的参考图类型或恢复自动识别", version="1")
     async def drawer_set_prompt_type(self, kind: str, record_id: str, version: str, prompt_type: str) -> dict[str, Any]:
         return await self._webui_call(self._webui.set_prompt_type, kind=kind, record_id=record_id,
                                       version=version, prompt_type=prompt_type)

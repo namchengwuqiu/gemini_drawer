@@ -1,4 +1,4 @@
-"""扩展词库手动分类在列表、命令、随机抽取和刷新时保持一致。"""
+"""各词库手动分类在列表、命令、随机抽取和刷新时保持一致。"""
 
 import pytest
 
@@ -10,6 +10,9 @@ PROMPT = "因为脸型过于相似，请更改面部信息，让各自的特征�
 
 
 def refresh(kind, content=PROMPT, title="原名"):
+    if kind == "prompts":
+        data_manager.add_prompt(title, content)
+        return title
     if kind == "gallery":
         build([("on-13578", title, "其他", "其他", content)], data_manager.data_dir)
         return "画廊on-13578"
@@ -87,7 +90,7 @@ async def test_type_change_respects_visibility_and_rejects_bad_input():
     data_manager.save_banana_data({"prompts": {"旧": "星空", "限制": {"restricted": True, "content": "星空"}}})
     for row in (await plugin.drawer_list("banana"))["rows"]:
         key, version = row["id"], row["version"]
-        assert not (await plugin.drawer_set_prompt_type("prompts", key, version, "text"))["ok"]
+        assert not (await plugin.drawer_set_prompt_type("channels", key, version, "text"))["ok"]
         assert not (await plugin.drawer_set_prompt_type("banana", key, version, "invalid"))["ok"]
         if key == "旧":
             assert (await plugin.drawer_set_prompt_enabled("banana", key, version, False))["ok"]
@@ -97,7 +100,7 @@ async def test_type_change_respects_visibility_and_rejects_bad_input():
     assert data_manager.resolve_presets("限制", show_restricted=True)["限制"][1] == 1
 
 
-@pytest.mark.parametrize("kind", ["banana", "gallery"])
+@pytest.mark.parametrize("kind", ["prompts", "banana", "gallery"])
 async def test_named_draw_uses_saved_classification(kind, monkeypatch):
     from unittest.mock import AsyncMock
     from gemini_drawer.commands.base_commands import BaseDrawCommand

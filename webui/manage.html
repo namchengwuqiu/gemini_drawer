@@ -820,6 +820,7 @@
       history: "绘图记录",
       statistics: "渠道统计",
     };
+    const promptKinds = ["prompts", "banana", "gallery"];
     let kind = "channels",
       mediaType = "all",
       historyStatus = "all",
@@ -929,7 +930,7 @@
           media_type: nextMedia,
           status: nextStatus,
           prompt_status: $("prompt-status").value,
-          prompt_type: nextKind === kind && ["banana", "gallery"].includes(kind) ? $("prompt-type").value : "all",
+          prompt_type: nextKind === kind && promptKinds.includes(kind) ? $("prompt-type").value : "all",
           period: nextPeriod,
         });
       } catch (error) {
@@ -966,7 +967,9 @@
         $("page-info").textContent = `${page} / ${pages}`;
         renderRows(result.rows);
         renderUnassigned(mediaType === "all" ? result.unassigned : null);
-        if (["banana", "gallery"].includes(kind)) {
+        if (kind === "prompts") {
+          $("library-meta").textContent = "可在参考图类型列修改分类。修改后立即保存，编辑正文时保留手动分类。";
+        } else if (["banana", "gallery"].includes(kind)) {
           $("library-meta").textContent = kind === "gallery"
             ? `/随机文生图 只抽文生图，/随机 只抽单图。多图不参与随机。最近导入时间 ${result.gallery.synced_at ? formatTime(result.gallery.synced_at) : "尚未导入"}`
             : `内容只读，可单独禁用 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
@@ -1058,12 +1061,13 @@
           ? ["渠道 / API 地址", "模型 / 协议", "状态", "操作"]
           : ["banana", "gallery"].includes(kind)
             ? ["名称 / 分类", "内容预览", "参考图类型 / 标记", "操作"]
-            : ["名称", "内容预览", "参考图 / 长度", "操作"];
+            : ["名称", "内容预览", "参考图类型 / 长度", "操作"];
       $("columns").replaceChildren(
         ...titles.map((title, i) => {
           const cell = text("th", title);
           cell.scope = "col";
-          cell.style.width = (["banana", "gallery"].includes(kind)
+          cell.style.width = (kind === "prompts" ? ["23%", "32%", "21%", "24%"]
+            : ["banana", "gallery"].includes(kind)
             ? ["26%", "32%", "21%", "21%"] : ["28%", "32%", "16%", "24%"])[i];
           return cell;
         }),
@@ -1078,10 +1082,8 @@
               ? "没有匹配记录，请调整搜索条件。"
               : kind === "history"
                 ? (historyStatus === "all" ? "暂无绘图记录，发起一次绘图后可在这里查看。" : "暂无此状态的绘图记录。")
-              : ["banana", "gallery"].includes(kind) && ($("prompt-type").value !== "all" || $("prompt-status").value !== "all")
+              : promptKinds.includes(kind) && ($("prompt-type").value !== "all" || $("prompt-status").value !== "all")
                 ? "没有符合条件的词条，请调整类型或状态。"
-              : kind === "prompts" && $("prompt-status").value !== "all"
-                ? ($("prompt-status").value === "disabled" ? "暂无已禁用的提示词。" : "暂无已启用的提示词。")
               : kind === "gallery" ? "点击“更新画廊”获取提示词。"
               : kind === "banana"
                 ? "暂无大香蕉词库，点击“更新词库”获取。"
@@ -1133,11 +1135,12 @@
           cells[0].append(text("span", record.enabled ? "已启用" : "已禁用",
             "badge" + (record.enabled ? " on" : "")));
           cells[1].append(text("div", record.preview));
-          if (["banana", "gallery"].includes(kind)) {
+          if (record.minimum_reference_images != null) {
             cells[2].append(referenceSelect(record));
             if (record.minimum_reference_images > 1)
               cells[2].append(text("div", `至少 ${record.minimum_reference_images} 张参考图`, "subline"));
-            cells[2].append(text("div", record.restricted ? "限制级" : "普通", "subline"));
+            if (kind !== "prompts")
+              cells[2].append(text("div", record.restricted ? "限制级" : "普通", "subline"));
           } else {
             cells[2].append(text("div", referenceLabel(record.minimum_reference_images)));
           }
@@ -1161,7 +1164,7 @@
               runAction("delete", record),
             ),
           );
-        if (kind === "prompts" || ["banana", "gallery"].includes(kind))
+        if (promptKinds.includes(kind))
           actions.prepend(button(record.enabled ? "禁用" : "启用", () =>
             runAction("set_prompt_enabled", record),
           ));
@@ -2010,11 +2013,11 @@
         mediaType = ["image", "video"].includes(state.media_type) ? state.media_type : "all";
         historyStatus = ["running", "success", "failed", "cancelled", "interrupted"].includes(state.status) ? state.status : "all";
         $("history-status").value = historyStatus;
-        $("prompt-type").hidden = !["banana", "gallery"].includes(kind);
+        $("prompt-type").hidden = !promptKinds.includes(kind);
         $("prompt-type").value = !$("prompt-type").hidden && ["text", "single", "multi"].includes(state.prompt_type)
           ? state.prompt_type : "all";
         $("prompt-status").value = ["enabled", "disabled"].includes(state.prompt_status) ? state.prompt_status : "all";
-        $("prompt-status").hidden = !["prompts", "gallery", "banana"].includes(kind);
+        $("prompt-status").hidden = !promptKinds.includes(kind);
         $("history-filter").hidden = kind !== "history";
         $("history-hint").hidden = kind !== "history";
         $("channel-filter").hidden = kind !== "channels";
@@ -2037,7 +2040,7 @@
         $("add").textContent = "添加" + labels[kind];
         $("add").hidden = ["gallery", "banana", "history", "statistics"].includes(kind);
         $("update-library").hidden = !["banana", "gallery"].includes(kind);
-        $("library-meta").hidden = !["banana", "gallery"].includes(kind);
+        $("library-meta").hidden = !promptKinds.includes(kind);
         document
           .querySelectorAll("[data-kind]")
           .forEach((button) =>

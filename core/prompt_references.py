@@ -89,15 +89,15 @@ def minimum_reference_images(prompt: str) -> int:
     return minimum or int(bool(_SOURCE.search(text)))
 
 
-def reference_key(kind: str, name: str, entry: dict) -> str:
-    """画廊使用编号。大香蕉不同栏目可能共用 ID，旧格式没有 ID 时使用完整键。"""
-    if kind == "banana" and entry.get("prompt_id"):
+def reference_key(kind: str, name: str, entry: dict | str) -> str:
+    """本地使用名称，画廊使用编号。大香蕉不同栏目可能共用 ID，旧格式没有 ID 时使用完整键。"""
+    if kind == "banana" and isinstance(entry, dict) and entry.get("prompt_id"):
         section = str(entry.get("section_id") or "")
         return f"id:{len(section)}:{section}:{entry['prompt_id']}"
     return name
 
 
-def manual_type(data: dict, kind: str, name: str, entry: dict) -> str:
+def manual_type(data: dict, kind: str, name: str, entry: dict | str) -> str:
     overrides = data.get(f"{kind}_reference_types", {})
     return overrides.get(reference_key(kind, name, entry), "auto")
 

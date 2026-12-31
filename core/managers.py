@@ -121,7 +121,7 @@ def _normalize_data_config(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("顶层必须是 JSON 对象")
     for field in ("prompts", "channels", "disabled_prompts", "disabled_banana", "disabled_gallery",
-                  "banana_reference_types", "gallery_reference_types"):
+                  "prompts_reference_types", "banana_reference_types", "gallery_reference_types"):
         value = raw.get(field, {})
         if not isinstance(value, dict):
             raise ValueError(f"{field} 字段必须是对象")
@@ -560,7 +560,7 @@ class DataManager:
         """按生效分类抽取，保留短名称但不以易变的别名存储分类。"""
         with self.lock:
             prompts = dict(self.get_prompts())
-            modes = {}
+            modes = dict(self.data.get("prompts_reference_types", {}))
             if include_banana:
                 aliases = self.get_banana_prompt_aliases(show_restricted)
                 for original, entry in self.get_banana_prompt_entries(show_restricted).items():
@@ -610,7 +610,8 @@ class DataManager:
             for original, merged in banana_names.items():
                 if name == merged:
                     return {name: banana(original)}
-            return {name: (prompts[name], minimum_reference_images(prompts[name]))}
+            content = prompts[name]
+            return {name: (content, self._local_references(name, content))}
         if name in self.data.get("disabled_prompts", {}) or name in self.data.get("disabled_banana", {}):
             return {}
         if include_gallery and name.startswith("画廊") and name not in self.data.get("disabled_gallery", {}):
@@ -640,6 +641,16 @@ class DataManager:
             return prompts
         return {name: content for name, content in prompts.items() if name not in disabled}
 
+    def _local_references(self, name: str, content: str) -> int:
+        mode = manual_type(self.data, "prompts", name, content)
+        return effective_refs(minimum_reference_images(content), mode)
+
+    @_serialized()
+    def local_prompt_references(self) -> Dict[str, int]:
+        """帮助列表按同一份本地数据生成调用指令。"""
+        return {name: self._local_references(name, content)
+                for name, content in self.get_prompts().items() if isinstance(content, str)}
+
     @_serialized(refresh=True)
     def add_prompt(self, name: str, prompt: str):
         if "prompts" not in self.data:
@@ -652,6 +663,7 @@ class DataManager:
         if name in self.data.get("prompts", {}):
             del self.data["prompts"][name]
             self.data.get("disabled_prompts", {}).pop(name, None)
+            self.data.get("prompts_reference_types", {}).pop(name, None)
             self.save_data()
             return True
         return False
