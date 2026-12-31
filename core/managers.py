@@ -117,11 +117,12 @@ def _normalize_data_config(raw: Any) -> Dict[str, Any]:
     """校验 data.json 顶层结构；结构非法时抛 ValueError。"""
     if not isinstance(raw, dict):
         raise ValueError("顶层必须是 JSON 对象")
-    for field in ("prompts", "channels"):
+    for field in ("prompts", "channels", "disabled_prompts", "disabled_banana"):
         value = raw.get(field, {})
         if not isinstance(value, dict):
             raise ValueError(f"{field} 字段必须是对象")
-        raw[field] = value
+        if field in ("prompts", "channels"):
+            raw[field] = value
     return raw
 
 
@@ -426,19 +427,21 @@ class DataManager:
             and self._banana_count_flag == flag
         ):
             return self._banana_count_cache
-        count = len(self.get_banana_prompt_entries(show_restricted=flag))
+        count = len(self.get_banana_prompt_entries(show_restricted=flag, include_disabled=True))
         self._banana_count_cache = count
         self._banana_count_stamp = stamp
         self._banana_count_flag = flag
         return count
 
-    def get_banana_prompt_entries(self, show_restricted: bool = False) -> Dict[str, Dict[str, Any]]:
+    @_serialized()
+    def get_banana_prompt_entries(self, show_restricted: bool = False, *, include_disabled: bool = False) -> Dict[str, Dict[str, Any]]:
         """返回过滤后的大香蕉提示词条目，保留元数据用于搜索展示。"""
         banana_data = self.load_banana_data()
         raw_prompts = banana_data.get("prompts", {})
         if not isinstance(raw_prompts, dict):
             return {}
 
+        disabled = {} if include_disabled else self._load_data().get("disabled_banana", {})
         filtered: Dict[str, Dict[str, Any]] = {}
         for name, entry in raw_prompts.items():
             if isinstance(entry, str):
@@ -452,7 +455,7 @@ class DataManager:
             else:
                 continue
 
-            if restricted and not show_restricted:
+            if name in disabled or (restricted and not show_restricted):
                 continue
             if not isinstance(content, str) or not content.strip():
                 continue
@@ -485,15 +488,16 @@ class DataManager:
         return prompts
 
     def _effective_prompt_catalog(
-        self, include_banana: bool, show_restricted: bool,
+        self, include_banana: bool, show_restricted: bool, *, include_disabled: bool = False,
     ) -> Tuple[Dict[str, str], Dict[str, str]]:
         """同时保留大香蕉原始键到合并后名称的映射，供短名称解析使用。"""
-        merged = dict(self.get_prompts())
+        # 先给所有词条分配名称，再过滤，避免禁用后同名指令指向其他词条。
+        merged = dict(self.get_prompts(include_disabled=True))
+        disabled = set() if include_disabled else set(self.data.get("disabled_prompts", {}))
+        disabled_banana = {} if include_disabled else self.data.get("disabled_banana", {})
         banana_names: Dict[str, str] = {}
-        if not include_banana:
-            return merged, banana_names
-
-        for name, prompt in self.get_banana_prompts(show_restricted=show_restricted).items():
+        entries = self.get_banana_prompt_entries(show_restricted, include_disabled=True) if include_banana else {}
+        for name, entry in entries.items():
             target_name = name
             if target_name in merged:
                 suffix = "#banana"
@@ -502,21 +506,28 @@ class DataManager:
                 while target_name in merged:
                     target_name = f"{name}{suffix}{counter}"
                     counter += 1
-            merged[target_name] = prompt
-            banana_names[name] = target_name
+            merged[target_name] = entry["content"]
+            if name in disabled_banana:
+                disabled.add(target_name)
+            else:
+                banana_names[name] = target_name
+        for name in disabled:
+            merged.pop(name, None)
         return merged, banana_names
 
-    def get_banana_prompt_aliases(self, show_restricted: bool = False) -> Dict[str, str]:
+    @_serialized()
+    def get_banana_prompt_aliases(self, show_restricted: bool = False, *, include_disabled: bool = False) -> Dict[str, str]:
         """返回原始键到可调用短名称的映射；同名词条全部追加阿拉伯数字。"""
-        entries = self.get_banana_prompt_entries(show_restricted=True)
+        entries = self.get_banana_prompt_entries(show_restricted=True, include_disabled=True)
+        disabled = {} if include_disabled else self._load_data().get("disabled_banana", {})
         titles = {
             name: str(entry.get("source_title") or name.rsplit("/", 1)[-1]).strip()
             for name, entry in entries.items()
         }
         counts = Counter(titles.values())
         # 先保留真实标题和完整名称，避免“举猫猫”的编号占用已有的“举猫猫1”。
-        all_prompts, _ = self._effective_prompt_catalog(True, True)
-        local_names = set(self.get_prompts())
+        all_prompts, _ = self._effective_prompt_catalog(True, True, include_disabled=True)
+        local_names = set(self.get_prompts(include_disabled=True))
         reserved = set(all_prompts) | set(titles.values())
         used = set()
         aliases: Dict[str, str] = {}
@@ -530,10 +541,11 @@ class DataManager:
                     number += 1
                 alias = f"{title}{number}"
             used.add(alias)
-            if show_restricted or not entries[name].get("restricted", False):
+            if name not in disabled and (show_restricted or not entries[name].get("restricted", False)):
                 aliases[name] = alias
         return aliases
 
+    @_serialized()
     def get_prompt_matches(
         self, name: str, include_banana: bool = True, show_restricted: bool = False,
     ) -> Dict[str, str]:
@@ -541,7 +553,7 @@ class DataManager:
         prompts, banana_names = self._effective_prompt_catalog(include_banana, show_restricted)
         if name in prompts:
             return {name: prompts[name]}
-        if not include_banana:
+        if not include_banana or name in self.data.get("disabled_prompts", {}) or name in self.data.get("disabled_banana", {}):
             return {}
         aliases = self.get_banana_prompt_aliases(show_restricted)
         for original, alias in aliases.items():
@@ -555,10 +567,14 @@ class DataManager:
         }
 
     @_serialized()
-    def get_prompts(self) -> Dict[str, str]:
+    def get_prompts(self, *, include_disabled: bool = False) -> Dict[str, str]:
         # 与 get_channels 一致：从文件刷新（命中指纹缓存时无额外解析开销）
         self.data = self._load_data()
-        return self.data.get("prompts", {})
+        prompts = self.data.get("prompts", {})
+        disabled = self.data.get("disabled_prompts", {})
+        if not disabled or include_disabled:
+            return prompts
+        return {name: content for name, content in prompts.items() if name not in disabled}
 
     @_serialized(refresh=True)
     def add_prompt(self, name: str, prompt: str):
@@ -571,6 +587,7 @@ class DataManager:
     def delete_prompt(self, name: str) -> bool:
         if name in self.data.get("prompts", {}):
             del self.data["prompts"][name]
+            self.data.get("disabled_prompts", {}).pop(name, None)
             self.save_data()
             return True
         return False

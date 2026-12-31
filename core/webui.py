@@ -83,6 +83,8 @@ class DrawerWebUI:
         keys = _read(self.keys.keys_file, {"keys": [], "current_index": 0})
         if any(not isinstance(data.get(field, {}), dict) for field in ("channels", "prompts")):
             raise ValueError("data.json 的 channels 和 prompts 必须是对象。")
+        if any(not isinstance(data.get(field, {}), dict) for field in ("disabled_prompts", "disabled_banana")):
+            raise ValueError("data.json 的禁用词条配置必须是对象。")
         if not isinstance(keys.get("keys", []), list) or any(
             not isinstance(key, dict) or not isinstance(key.get("value"), str)
             for key in keys.get("keys", [])
@@ -129,20 +131,30 @@ class DrawerWebUI:
 
     def list_records(self, kind: str, search: str = "", page: int = 1,
                      channel: str = "", unassigned: bool = False, media_type: str = "all",
-                     status: str = "all") -> Dict[str, Any]:
+                     status: str = "all", prompt_status: str = "all") -> Dict[str, Any]:
         if kind == "history":
             return self._include_counts(self._history().list_records(search, page, status))
+        if prompt_status not in ("all", "enabled", "disabled"):
+            raise ValueError("提示词状态只支持全部、已启用或已禁用。")
         if media_type not in ("all", "image", "video"):
             raise ValueError("渠道类型只支持全部、图片或视频。")
         if type(page) is not int or page < 1:
             raise ValueError("页码必须是正整数。")
         with self.data.lock, self.keys.lock:
             data, keys = self._snapshot()
+            disabled = data.get(f"disabled_{kind}", {})
+
+            def matches_status(name: str) -> bool:
+                status_name = "disabled" if name in disabled else "enabled"
+                return prompt_status in ("all", status_name)
+
             if kind == "banana":
                 banana, entries = self._banana_entries()
-                aliases = self.data.get_banana_prompt_aliases(show_restricted=True)
+                aliases = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True)
                 rows = []
                 for name, entry in entries.items():
+                    if not matches_status(name):
+                        continue
                     alias = aliases[name]
                     if search.casefold() not in (alias + " " + name + " " + json.dumps(entry, ensure_ascii=False)).casefold():
                         continue
@@ -153,7 +165,10 @@ class DrawerWebUI:
                                  "restricted": bool(entry.get("restricted", False))})
                 result = self._page(rows, page, data, keys)
                 for row in result["rows"]:
-                    row["minimum_reference_images"] = minimum_reference_images(entries[row["id"]]["content"])
+                    entry = entries[row["id"]]
+                    row["version"] = _version(kind, entry)
+                    row["enabled"] = row["id"] not in disabled
+                    row["minimum_reference_images"] = minimum_reference_images(entry["content"])
                 result["banana"] = {"synced_at": str(banana.get("synced_at") or "尚未同步"),
                                     "remote_last_updated": str(banana.get("remote_last_updated") or "未知"),
                                     "readonly": True}
@@ -177,6 +192,8 @@ class DrawerWebUI:
                 return self._page(rows, page, data, keys)
             rows = []
             for name, raw in self._collection(kind, data, keys).items():
+                if kind == "prompts" and not matches_status(name):
+                    continue
                 row = {"id": name, "version": _version(kind, raw)}
                 if kind == "channels":
                     info = _channel(raw)
@@ -208,6 +225,7 @@ class DrawerWebUI:
             result = self._page(rows, page, data, keys)
             if kind == "prompts":
                 for row in result["rows"]:
+                    row["enabled"] = row["id"] not in disabled
                     content = data["prompts"][row["id"]]
                     row["minimum_reference_images"] = (
                         minimum_reference_images(content) if isinstance(content, str) else None
@@ -257,7 +275,7 @@ class DrawerWebUI:
                 if record_id not in entries:
                     raise ValueError("词条已更新或不存在，请刷新词库列表。")
                 entry = entries[record_id]
-                alias = self.data.get_banana_prompt_aliases(show_restricted=True)[record_id]
+                alias = self.data.get_banana_prompt_aliases(show_restricted=True, include_disabled=True)[record_id]
                 content = entry["content"]
                 minimum_images = minimum_reference_images(content)
                 prefix = "/多图+" if minimum_images > 1 else "/+"
@@ -294,6 +312,31 @@ class DrawerWebUI:
                 raise ValueError("该记录超过页面单次编辑大小限制，请直接编辑 JSON 文件。")
             return result
 
+    def _save_data(self, data: Dict[str, Any]) -> None:
+        previous_data = self.data.data
+        self.data.data = data
+        try:
+            self.data.save_data()
+        except BaseException:
+            self.data.data = previous_data
+            raise
+
+    def set_prompt_enabled(self, kind: str, record_id: str, version: str, enabled: bool) -> Dict[str, Any]:
+        if kind not in ("prompts", "banana") or type(enabled) is not bool:
+            raise ValueError("请选择提示词及有效的启用状态。")
+        with self.data.lock, self.keys.lock:
+            data, _ = self._snapshot()
+            entries = self._banana_entries()[1] if kind == "banana" else data.get("prompts", {})
+            if record_id not in entries or _version(kind, entries[record_id]) != version:
+                raise ValueError("词条已修改或删除，请刷新后重试。")
+            disabled = data.setdefault(f"disabled_{kind}", {})
+            if enabled:
+                disabled.pop(record_id, None)
+            else:
+                disabled[record_id] = True
+            self._save_data(data)
+            return {"id": record_id, "message": "已启用提示词" if enabled else "已禁用提示词"}
+
     def change(self, kind: str, operation: str, record_id: str, version: str,
                payload: Dict[str, Any]) -> Dict[str, Any]:
         if kind == "history":
@@ -319,6 +362,8 @@ class DrawerWebUI:
             if operation == "delete":
                 if kind == "channels":
                     reordered = reposition_channel(collection, record_id, None)
+                if kind == "prompts":
+                    data.get("disabled_prompts", {}).pop(record_id, None)
                 del collection[record_id]
             elif operation == "reset":
                 if kind != "keys":
@@ -366,13 +411,7 @@ class DrawerWebUI:
                 self.keys.save_config(keys)
             else:
                 data[kind] = collection
-                previous_data = self.data.data
-                self.data.data = data
-                try:
-                    self.data.save_data()
-                except BaseException:
-                    self.data.data = previous_data
-                    raise
+                self._save_data(data)
             message = "已删除" if operation == "delete" else "已重置" if operation == "reset" else "已保存"
             if reordered:
                 message += f"，已自动调整 {reordered} 个渠道的请求顺序"

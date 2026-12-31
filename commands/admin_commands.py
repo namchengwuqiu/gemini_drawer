@@ -235,7 +235,7 @@ class AddPromptCommand(BaseAdminCommand):
             await self._send_text("❌ 内容不能为空！")
             return True, "参数不全", True
 
-        if name in data_manager.get_prompts():
+        if name in data_manager.get_prompts(include_disabled=True):
             await self._send_text(f"❌ 名称 `{name}` 已存在。")
             return True, "名称重复", True
 
@@ -314,7 +314,7 @@ class ModifyPromptCommand(BaseAdminCommand):
             await self._send_text("❌ 内容不能为空！")
             return True, "参数不全", True
 
-        if name not in data_manager.get_prompts():
+        if name not in data_manager.get_prompts(include_disabled=True):
             await self._send_text(f"❌ 未找到提示词 `{name}`。\n如需添加新提示词，请使用 `/添加提示词` 命令。")
             return True, "提示词不存在", True
 

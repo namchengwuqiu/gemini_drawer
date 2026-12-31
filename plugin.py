@@ -388,9 +388,10 @@ class GeminiDrawerPlugin(MaiBotPlugin):
     @API("drawer_list", description="读取绘图管理页面的分页数据", version="1")
     async def drawer_list(self, kind: str, search: str = "", page: int = 1,
                           channel: str = "", unassigned: bool = False, media_type: str = "all",
-                          status: str = "all") -> dict[str, Any]:
+                          status: str = "all", prompt_status: str = "all") -> dict[str, Any]:
         result = await self._webui_call(self._webui.list_records, kind=kind, search=search, page=page,
-                                       channel=channel, unassigned=unassigned, media_type=media_type, status=status)
+                                       channel=channel, unassigned=unassigned, media_type=media_type, status=status,
+                                       prompt_status=prompt_status)
         if result["ok"] and kind == "channels":
             for row in result["rows"]:
                 row["test"] = self._channel_tests.status(row["id"], previews=False)
@@ -431,6 +432,11 @@ class GeminiDrawerPlugin(MaiBotPlugin):
             return {"ok": False, "message": "记录内容不是有效的 JSON。"}
         return await self._webui_call(self._webui.change, kind=kind, operation="save", record_id=record_id,
                                       version=version, payload=record)
+
+    @API("drawer_set_prompt_enabled", description="启用或禁用单条提示词", version="1")
+    async def drawer_set_prompt_enabled(self, kind: str, record_id: str, version: str, enabled: bool) -> dict[str, Any]:
+        return await self._webui_call(self._webui.set_prompt_enabled, kind=kind, record_id=record_id,
+                                      version=version, enabled=enabled)
 
     @API("drawer_delete", description="从原 JSON 文件删除单条记录", version="1")
     async def drawer_delete(self, kind: str, record_id: str, version: str) -> dict[str, Any]:

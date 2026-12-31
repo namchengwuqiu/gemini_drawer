@@ -41,6 +41,10 @@
             "unassigned": {
               "type": "boolean"
             },
+            "prompt_status": {
+              "type": "string",
+              "choices": ["all", "enabled", "disabled"]
+            },
             "status": {
               "type": "string",
               "choices": ["all", "running", "success", "failed", "cancelled", "interrupted"]
@@ -125,6 +129,16 @@
               "required": true,
               "max_length": 50000
             }
+          }
+        },
+        "set_prompt_enabled": {
+          "api": "drawer_set_prompt_enabled",
+          "version": "1",
+          "parameters": {
+            "kind": {"type": "string", "required": true, "choices": ["prompts", "banana"]},
+            "record_id": {"type": "string", "required": true, "max_length": 1024},
+            "version": {"type": "string", "required": true, "max_length": 64},
+            "enabled": {"type": "boolean", "required": true}
           }
         },
         "delete": {

@@ -516,3 +516,78 @@ def test_inline_duplicate_warning_is_channel_scoped_and_masked(store):
     result = web.list_records("channels")
     assert result["rows"][0]["duplicate_inline_key"]
     assert "legacy-secret" not in json.dumps(result)
+
+
+def test_prompt_switch_persists_and_preserves_edits(store):
+    web, data, _, _ = store
+    row = web.list_records("prompts")["rows"][0]
+    assert row["enabled"]
+    web.set_prompt_enabled("prompts", "头像", row["version"], False)
+    assert not web.list_records("prompts")["rows"][0]["enabled"]
+    assert not DataManager(data.data_file).get_prompt_matches("头像")
+    web.change("prompts", "save", "头像", row["version"], {"text": "新头像"})
+    assert not data.get_effective_prompts(include_banana=False)
+    with pytest.raises(ValueError, match="刷新"):
+        web.set_prompt_enabled("prompts", "头像", row["version"], True)
+    version = web.detail("prompts", "头像")["version"]
+    web.set_prompt_enabled("prompts", "头像", version, True)
+    assert data.get_prompt_matches("头像") == {"头像": "新头像"}
+    web.set_prompt_enabled("prompts", "头像", version, False)
+    web.change("prompts", "delete", "头像", version, {})
+    data.add_prompt("头像", "重建")
+    assert data.get_prompts() == {"头像": "重建"}
+
+
+def test_banana_switch_preserves_aliases_and_survives_sync(store):
+    web, data, _, _ = store
+    first, second = "大香蕉/A/猫", "大香蕉/B/猫"
+    data.save_banana_data({"prompts": {first: "a", second: "b"}})
+    before = data.banana_file.read_bytes()
+    row = web.list_records("banana", "猫1")["rows"][0]
+    web.set_prompt_enabled("banana", first, row["version"], False)
+    assert data.banana_file.read_bytes() == before
+    assert data.get_banana_prompts() == {second: "b"}
+    assert not data.get_prompt_matches(first)
+    assert not data.get_prompt_matches("猫1")
+    assert data.get_effective_prompts(short_names=True) == {"头像": "人物头像", "猫2": "b"}
+    data.save_banana_data({"prompts": {second: "b", first: "updated"}})
+    result = web.list_records("banana", "猫1")
+    assert result["counts"]["banana"] == 2
+    assert not result["rows"][0]["enabled"]
+    assert not data.get_prompt_matches("猫1", show_restricted=True)
+    assert web.detail("banana", first)["payload"]["text"] == "updated"
+    web.set_prompt_enabled("banana", first, result["rows"][0]["version"], True)
+    assert data.get_prompt_matches("猫1") == {"猫1": "updated"}
+
+
+def test_disabled_local_name_cannot_fall_through_to_banana(store):
+    web, data, _, _ = store
+    data.save_banana_data({"prompts": {"大香蕉/A/头像": "扩展"}})
+    web.set_prompt_enabled("prompts", "头像", web.detail("prompts", "头像")["version"], False)
+    assert not data.get_prompt_matches("头像")
+    assert data.get_prompt_matches("头像1") == {"头像1": "扩展"}
+
+
+@pytest.mark.parametrize("kind", ["prompts", "banana"])
+def test_prompt_status_filter_before_paging_and_after_enable(store, kind):
+    web, data, _, _ = store
+    prompts = {f"预设{i}": f"风景 {i}" for i in range(44)}
+    if kind == "banana":
+        data.save_banana_data({"prompts": prompts})
+    else:
+        data.data["prompts"] = prompts
+    data.data[f"disabled_{kind}"] = {f"预设{i}": True for i in range(0, 42, 2)}
+    data.save_data()
+    assert web.list_records(kind)["total"] == 44
+    assert web.list_records(kind, prompt_status="enabled")["total"] == 23
+    result = web.list_records(kind, "风景", page=2, prompt_status="disabled")
+    assert result["total"] == 21 and result["pages"] == 2
+    row, = result["rows"]
+    assert row["id"] == "预设40" and not row["enabled"]
+    web.set_prompt_enabled(kind, row["id"], row["version"], True)
+    result = web.list_records(kind, page=2, prompt_status="disabled")
+    assert result["page"] == 1 and result["total"] == 20
+    assert web.list_records(kind, "风景 40", prompt_status="disabled")["total"] == 0
+    assert web.list_records(kind, "风景 40", prompt_status="enabled")["total"] == 1
+    with pytest.raises(ValueError, match="提示词状态"):
+        web.list_records(kind, prompt_status="invalid")

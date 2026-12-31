@@ -109,6 +109,19 @@
   .toolbar {
     margin-bottom: 16px;
   }
+  #prompt-status {
+    width: 124px;
+    margin-right: auto;
+    cursor: pointer;
+  }
+  #list-toolbar:has(#prompt-status:not([hidden])) {
+    gap: 8px;
+    align-items: stretch;
+  }
+  #list-toolbar:has(#prompt-status:not([hidden])) :is(input, select, button) {
+    height: 42px;
+    padding-block: 0;
+  }
   .maibot-button {
     border: 1px solid var(--maibot-border);
     border-radius: var(--maibot-radius);
@@ -361,6 +374,10 @@
       max-width: none;
       width: 100%;
       flex-basis: 100%;
+    }
+    #prompt-status {
+      flex: 1;
+      min-width: 0;
     }
     .fields {
       grid-template-columns: 1fr;
@@ -656,6 +673,11 @@
         搜索
       </button>
     </form>
+    <select class="maibot-select" id="prompt-status" aria-label="提示词状态" hidden>
+      <option value="all">全部状态</option>
+      <option value="enabled">已启用</option>
+      <option value="disabled">已禁用</option>
+    </select>
     <label id="history-filter" hidden>绘图状态
       <select class="maibot-select" id="history-status">
         <option value="all">全部状态</option>
@@ -810,6 +832,7 @@
         .querySelectorAll("button")
         .forEach((button) => (button.disabled = value));
       $("fieldset").disabled = value;
+      $("prompt-status").disabled = value;
       $("history-status").disabled = value;
       $("table-wrap").setAttribute("aria-busy", String(value));
       if (!value) {
@@ -881,6 +904,7 @@
           page: nextPage,
           media_type: nextMedia,
           status: nextStatus,
+          prompt_status: $("prompt-status").value,
           period: nextPeriod,
         });
       } catch (error) {
@@ -901,7 +925,8 @@
       try {
         const result = kind === "statistics"
           ? await call("query", "statistics", { period })
-          : await call("query", "list", { kind, search, page, media_type: mediaType, status: historyStatus });
+          : await call("query", "list", { kind, search, page, media_type: mediaType, status: historyStatus,
+              prompt_status: $("prompt-status").value });
         Object.entries(result.counts).forEach(
           ([name, count]) => { if ($("count-" + name)) $("count-" + name).textContent = count; },
         );
@@ -918,7 +943,7 @@
         renderUnassigned(mediaType === "all" ? result.unassigned : null);
         if (kind === "banana") {
           $("banana-meta").textContent =
-            `只读词库 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
+            `内容只读，可单独禁用 · 本地同步：${result.banana.synced_at} · 云端版本：${result.banana.remote_last_updated}`;
           const state = await call("query", "banana_status", {});
           watchBanana(state);
           if (state.status === "error") showError(new Error(state.message));
@@ -1025,6 +1050,8 @@
               ? "没有匹配记录，请调整搜索条件。"
               : kind === "history"
                 ? (historyStatus === "all" ? "暂无绘图记录，发起一次绘图后可在这里查看。" : "暂无此状态的绘图记录。")
+              : ["prompts", "banana"].includes(kind) && $("prompt-status").value !== "all"
+                ? ($("prompt-status").value === "disabled" ? "暂无已禁用的提示词。" : "暂无已启用的提示词。")
               : kind === "banana"
                 ? "暂无大香蕉词库，点击“更新词库”获取。"
                 : `暂无${labels[kind]}，点击“添加${labels[kind]}”开始。`,
@@ -1072,6 +1099,8 @@
         } else if (kind !== "history") {
           if (kind === "banana")
             cells[0].append(text("div", record.section_title, "subline"));
+          cells[0].append(text("span", record.enabled ? "已启用" : "已禁用",
+            "badge" + (record.enabled ? " on" : "")));
           cells[1].append(text("div", record.preview));
           cells[2].append(
             text("div", referenceLabel(record.minimum_reference_images)),
@@ -1099,6 +1128,10 @@
               runAction("delete", record),
             ),
           );
+        if (kind === "prompts" || kind === "banana")
+          actions.prepend(button(record.enabled ? "禁用" : "启用", () =>
+            runAction("set_prompt_enabled", record),
+          ));
         cells[3].append(actions);
         if (kind === "channels") {
           const testButton = button("测试生成", () => openChannelTest(record));
@@ -1255,7 +1288,8 @@
       $("error").hidden = true;
       try {
         const args = { record_id: record.id, version: record.version };
-        if (action === "delete") args.kind = recordKind;
+        if (action === "delete" || action === "set_prompt_enabled") args.kind = recordKind;
+        if (action === "set_prompt_enabled") args.enabled = !record.enabled;
         const result = await call("action", action, args);
         closeEditor();
         toast(result.message);
@@ -1890,6 +1924,7 @@
     document.querySelectorAll("[data-period]").forEach((button) => {
       button.onclick = () => navigate("statistics", "", 1, mediaType, historyStatus, button.dataset.period);
     });
+    $("prompt-status").onchange = () => navigate(kind, $("search").value.trim(), 1);
     $("history-status").onchange = () => navigate("history", search, 1, mediaType, $("history-status").value);
     window.maibot.ready
       .then(() => {
@@ -1905,6 +1940,8 @@
         mediaType = ["image", "video"].includes(state.media_type) ? state.media_type : "all";
         historyStatus = ["running", "success", "failed", "cancelled", "interrupted"].includes(state.status) ? state.status : "all";
         $("history-status").value = historyStatus;
+        $("prompt-status").value = ["enabled", "disabled"].includes(state.prompt_status) ? state.prompt_status : "all";
+        $("prompt-status").hidden = !["prompts", "banana"].includes(kind);
         $("history-filter").hidden = kind !== "history";
         $("history-hint").hidden = kind !== "history";
         $("channel-filter").hidden = kind !== "channels";
