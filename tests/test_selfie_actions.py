@@ -353,3 +353,38 @@ def test_video_empty_random_pool_uses_video_free_improvise_hint():
 
     asyncio.run(run())
 
+
+
+@pytest.mark.parametrize("scene,ratio", [
+    ("来一张全身照", "3:4"),
+    ("横幅从头到脚的自拍", "4:3"),
+    ("9:16 全身对镜自拍", "9:16"),
+    ("不要全身照，只拍半身", None),
+    ("在全身镜旁拍半身", None),
+])
+async def test_full_body_survives_half_body_rewrite(tmp_path, scene, ratio):
+    from unittest.mock import AsyncMock
+
+    action = DummySelfie()
+    action._polish_with_budget = _SelfieActionBase._polish_with_budget.__get__(action)
+    action.POLISH_TIMEOUT_SECONDS = 10
+    action._draw = AsyncMock(return_value=([b"photo"], ""))
+    action._send_images = AsyncMock(return_value=1)
+    reference = tmp_path / "base.jpg"
+    reference.write_bytes(b"base")
+    ok, _ = await SelfieGenerateAction._do_selfie(action, reference, scene)
+    assert ok and action._selfie_ratio == ratio
+    prompt = action._draw.await_args.args[0]
+    if ratio:
+        assert scene in prompt and "从头顶到双脚完整入镜" in prompt and "半身" not in prompt
+    else:
+        assert "半身自拍构图" in prompt and "双脚" not in prompt
+
+
+def test_random_pool_includes_full_body():
+    from gemini_drawer.config import SelfieConfig
+
+    action = DummySelfie(stream_id="full-body-pool")
+    pool = SelfieConfig().random_actions
+    picks = [action._compose_prompt("", pool, "") for _ in pool]
+    assert sum("全身" in prompt for prompt in picks) >= 3

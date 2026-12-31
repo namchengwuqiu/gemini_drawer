@@ -27,7 +27,7 @@ DEFAULT_SELFIE_POLISH_TEMPLATE = (
     "你是图生图自拍提示词编辑器。请将下面的画面要求扩写为一条自然、具体的中文画面描述，供图生图模型参考底图生成。\n"
     "要求：\n"
     "1. 只细化动作、姿势、服装、表情、镜头构图、光线与场景环境；\n"
-    "2. 若原始要求未指定拍摄视角，默认采用第一人称手持自拍或对镜自拍的近景/半身镜头，人物面向镜头互动"
+    "2. 要求全身照时保留全身构图，从头顶到双脚完整入镜，未指定机位时选穿衣镜对镜或远处定时拍摄。其他情况若未指定拍摄视角，默认采用第一人称手持自拍或对镜自拍的近景/半身镜头，人物面向镜头互动"
     "（不要写成两手都空着的第三人称他拍）；若原始要求已明确指定视角或全身生活照，则按原要求保持；\n"
     "3. 严禁虚构或改写人物的脸型、五官、瞳色、发色、发型、刘海、肤色、体型与年龄感，也不要指定任何画风或渲染风格词"
     "（人物外貌与画风完全由底图决定）；\n"
@@ -67,8 +67,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     name: str = Field(default="gemini_drawer", description="插件名称",
                       json_schema_extra=ui("插件名称", disabled=True))
-    version: str = Field(default="1.21.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
-    config_version: str = Field(default="1.21.0", description="配置版本",
+    version: str = Field(default="1.22.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
+    config_version: str = Field(default="1.22.0", description="配置版本",
                                 json_schema_extra=ui("配置版本", disabled=True))
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra=ui("启用插件"))
 
@@ -176,6 +176,9 @@ class SelfieConfig(PluginConfigBase):
             "在安静的咖啡馆角落单手撑着下巴，对着镜头浅笑自拍",
             "傍晚在柔和灯光下的街边散步，对着镜头随手拍下的日常自拍",
             "整理好穿搭站在镜子前，单手举手机对镜自拍",
+            "站在穿衣镜前单手持手机，手机不挡脸，竖幅全身对镜自拍，从头顶到双脚完整入镜",
+            "把手机架在远处定时拍摄，向镜头自然挥手，竖幅全身自拍，从头顶到双脚完整入镜",
+            "在玄关的穿衣镜前侧身展示今日穿搭，竖幅全身自拍，上下装和鞋子完整入镜",
         ],
         description="兜底随机动作列表",
         json_schema_extra=ui(

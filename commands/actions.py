@@ -2,6 +2,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 import random
+import re
 from pathlib import Path
 from typing import Tuple, List, Dict, Optional, Any
 
@@ -158,7 +159,7 @@ class _DrawActionMixin:
             images=images,
             mime_types=[get_image_mime_type(img) for img in images],
             aspect_ratio=(status_aspect_ratio(self.action_data["requested_action"])
-                          if self.action_data.get("autonomous_reply") else None),
+                          if self.action_data.get("autonomous_reply") else getattr(self, "_selfie_ratio", None)),
         )
         return await run_drawing(
             request=request,
@@ -560,6 +561,11 @@ class _SelfieActionBase(_DrawActionMixin, BaseAction):
             return False, str(e)
 
 
+def _wants_full_body(scene: str) -> bool:
+    text = re.sub(r"(?:不要|不需要|不用|别|无需|避免|不是)(?:拍|看|来)?全身|全身镜", "", scene)
+    return bool(re.search(r"全身|从头到脚|头脚完整|full[ -]?body|head[ -]to[ -]toe", text, re.I))
+
+
 class SelfieGenerateAction(_SelfieActionBase):
     action_name: str = "gemini_selfie"
     action_description: str = "发送一张自己的自拍照片"
@@ -577,7 +583,7 @@ class SelfieGenerateAction(_SelfieActionBase):
         "requested_action": (
             "完整自拍场景描述，只写服装、动作、姿势、表情、构图和场景"
             "（如'穿女仆装对镜自拍比心'、'傍晚在家戴耳机对着镜头随手自拍'）。"
-            "用户有具体要求时完整保留；用户未指定具体要求时，优先结合当前时段、季节、人设与聊天话题现构思一个贴合当下的日常自拍（不要写具体年月日数字），"
+            "用户有具体要求时完整保留，全身照需明确写出全身构图；用户未指定具体要求时，优先结合当前时段、季节、人设与聊天话题现构思一个贴合当下的日常自拍（不要写具体年月日数字），"
             "实在不想指定再传空字符串。人物外貌、发型发色和画风完全由人设底图决定，不要自行编造外貌、发型或额外指定画风。"
         )
     }
@@ -603,7 +609,21 @@ class SelfieGenerateAction(_SelfieActionBase):
                 self.get_config("selfie.random_actions") or [],
                 "对着镜头微笑自拍",
             )
-            full_prompt = await self._polish_with_budget(full_prompt, budget)
+            scene = self._extract_scene_request(full_prompt, self._identity_prompt())
+            full_body = _wants_full_body(scene)
+            self._selfie_ratio = None
+            if full_body:
+                ratio = re.search(r"(?<!\d)(3:4|9:16|4:3|16:9|1:1)(?!\d)", scene.replace("：", ":"))
+                self._selfie_ratio = ratio[1] if ratio else ("4:3" if re.search("横版|横幅|横向|横屏", scene) else "3:4")
+
+            original = full_prompt
+            full_prompt = await self._polish_with_budget(original, budget)
+            if full_body:
+                # 润色可能丢掉景别，甚至改写为冲突的半身镜头。
+                if re.search(r"半身|近景|特写|头肩|拍到膝盖|腰部以上|三分之二身", full_prompt):
+                    full_prompt = original
+                if "从头顶到双脚完整入镜" not in full_prompt:
+                    full_prompt += "\n全身构图，从头顶到双脚完整入镜，上下留白，不裁切头部或脚部。"
 
             logger.info("准备生成自拍")
             img_data, error = await self._draw(full_prompt, [image_bytes], budget=budget)

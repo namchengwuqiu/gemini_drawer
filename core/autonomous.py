@@ -25,6 +25,8 @@ def ordinary_chat(text: str) -> bool:
 
 # 名称也是最终画面要求的固定开头，重启后可直接从绘图记录识别，无需另存聊天内容。
 _FRAMES = {
+    "全身对镜": (10, ("站在穿衣镜前单手持机不挡脸", "侧身对着穿衣镜展示整套穿搭和鞋子，一手持机")),
+    "全身定时": (10, ("手机架在远处倒计时拍照，正面自然站立", "固定机位倒计时拍照，侧身迈出一步")),
     "手持近景": (25, ("平视头肩构图，脸偏在画面一侧，持机手臂留在画外", "从侧前方拍到肩颈，取景紧凑，保留自然的视线方向")),
     "环境半身": (20, ("横向构图，人物偏右，左侧留出清晰的环境细节", "腰部以上入镜，人物靠左，前景与背景都有层次")),
     "对镜自拍": (15, ("竖幅拍到膝盖，一手持机不挡脸，镜框入画", "从斜侧方取镜中半身和衣着，手机背面朝向镜子")),
@@ -38,6 +40,7 @@ _FRAMES = {
 _PORTRAIT = ("3:4", "9:16")
 _LANDSCAPE = ("4:3", "16:9")
 _RATIOS = {
+    "全身对镜": _PORTRAIT, "全身定时": _PORTRAIT,
     "手持近景": _PORTRAIT, "对镜自拍": _PORTRAIT, "环境半身": _LANDSCAPE,
     "定时拍摄": ("4:3", "3:4"), "斜角取景": ("3:4", "16:9"), "第一视角": ("3:4", "4:3"),
 }
@@ -160,6 +163,8 @@ def _choose_framing(recent: tuple[str, ...], excluded: set[str]) -> str:
     variants = _FRAMES[name][1]
     last = recent[shots.index(name)] if name in shots else ""
     angle = random.choice([v for v in variants if v not in last] or variants)
+    if name.startswith("全身"):
+        angle += "，从头顶到双脚完整入镜，上下留白"
     ratio = _choose_ratio(name, recent)
     direction = "横向" if ratio in _LANDSCAPE else "竖向"
     return f"{name}，{direction}画幅{ratio}，{angle}，画面仅涉及本人，无文字、屏幕内容或聊天界面"
@@ -188,9 +193,11 @@ def status_selfie_scene(reply: str, now: datetime, recent: tuple[str, ...] = ())
     if not activities or mood:
         excluded.add("第一视角")
     if activities or (location and location not in ("玄关", "衣柜")) or re.search(r"户外|外面|街上|路上|地铁|公交|床上", reply):
-        excluded.add("对镜自拍")
+        excluded.update(("对镜自拍", "全身对镜"))
+    if activities or location in ("床上", "床头", "地铁", "公交", "工位", "书桌", "餐桌"):
+        excluded.add("全身定时")
     framing = _choose_framing(recent, excluded)
-    setting = _choose_setting(location, kind, framing.startswith("对镜自拍"), recent)
+    setting = _choose_setting(location, kind, framing.startswith(("对镜自拍", "全身对镜")), recent)
     gestures = activities or _GESTURES
     if framing.startswith("手持近景"):
         gestures = [g for g in gestures if "衣摆" not in g and "袖口" not in g]

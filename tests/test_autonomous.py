@@ -485,3 +485,17 @@ async def test_corrupt_and_unwritable_quota_stop_generation(tmp_path, monkeypatc
     monkeypatch.setattr("gemini_drawer.core.autonomous._atomic_write_text", fail)
     assert "保存失败" in await quota.reserve("s", AutonomousConfig(), 1800000000)
     assert quota.error and not quota.rows
+
+
+@pytest.mark.parametrize("name", ["全身对镜", "全身定时"])
+def test_full_body_portrait_and_context(monkeypatch, name):
+    def choose(names, weights):
+        return [name if name in names else names[0]]
+
+    monkeypatch.setattr("gemini_drawer.core.autonomous.random.choices", choose)
+    now = datetime(2026, 12, 29, 10)
+    scene = status_selfie_scene("嗯", now)
+    assert scene.startswith(name) and status_aspect_ratio(scene) in ("3:4", "9:16")
+    assert "从头顶到双脚完整入镜" in polished_status_scene(scene, "嗯", "抬手挥了挥")
+    assert not status_selfie_scene("嗯", now, (scene,)).startswith(name)
+    assert not status_selfie_scene("我在看书", now).startswith(name)
