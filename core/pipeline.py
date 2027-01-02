@@ -16,6 +16,7 @@ Gemini Drawer 绘图管线
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -54,6 +55,45 @@ UNCERTAIN_SUBMISSION_SUFFIX = "；上游可能已接收本次请求，为避免�
 @dataclass
 class DrawingAttempts:
     count: int = 0
+
+
+class _EndpointBackoff:
+    """仅在当前进程中记录连续 5xx。所有操作在绘图协程中同步完成。"""
+
+    def __init__(self) -> None:
+        self.failures: dict[int, tuple[int, float]] = {}
+
+    @staticmethod
+    def _key(endpoint: Endpoint, edit: bool) -> int:
+        # 地址和 Key 不写入状态表或日志。文生图与编辑可能使用不同的上游接口。
+        return hash((endpoint.type, endpoint.url, endpoint.key, endpoint.model, endpoint.protocol,
+                     endpoint.stream, endpoint.response_format, endpoint.image_size, edit))
+
+    def record(self, endpoint: Endpoint, edit: bool, server_error: bool) -> None:
+        key = self._key(endpoint, edit)
+        previous, _ = self.failures.pop(key, (0, 0.0))
+        if server_error:
+            if len(self.failures) >= 512:
+                del self.failures[next(iter(self.failures))]
+            self.failures[key] = (min(previous + 1, 3), time.monotonic())
+
+    def order(self, endpoints: List[Endpoint], edit: bool, seconds: int, logger: Any) -> List[Endpoint]:
+        if seconds <= 0 or len(endpoints) < 2 or not self.failures:
+            return endpoints
+        now = time.monotonic()
+        ready, deferred = [], []
+        for endpoint in endpoints:
+            count, failed_at = self.failures.get(self._key(endpoint, edit), (0, 0.0))
+            if count >= 3 and now - failed_at < seconds:
+                deferred.append(endpoint)
+            else:
+                ready.append(endpoint)
+        if ready and deferred:
+            logger.info("连续 3 次 HTTP 5xx，本次绘图暂时后移端点：" + "、".join(ep.type for ep in deferred))
+        return ready + deferred
+
+
+_backoff = _EndpointBackoff()
 
 
 def endpoint_wait_seconds(endpoint: Endpoint) -> float:
@@ -103,6 +143,7 @@ async def run_drawing(
     debug_mode: bool = False,
     budget: Optional[TimeBudget] = None,
     attempts: Optional[DrawingAttempts] = None,
+    server_error_backoff_seconds: int = 1800,
 ) -> Tuple[List[str], str]:
     """依次尝试各端点直到成功。
 
@@ -117,6 +158,7 @@ async def run_drawing(
     endpoint_list = [
         ep if isinstance(ep, Endpoint) else Endpoint.from_dict(ep) for ep in endpoints
     ]
+    endpoint_list = _backoff.order(endpoint_list, request.has_image, server_error_backoff_seconds, logger)
     last_error = ""
 
     for i, endpoint in enumerate(endpoint_list):
@@ -154,6 +196,7 @@ async def run_drawing(
             attempts.count += 1
         state = GenerationState()
         result_received = False
+        server_error = False
         attempt_status = "failed"
         log_token = set_request_secrets(endpoint.key)
         try:
@@ -264,6 +307,7 @@ async def run_drawing(
             last_error = str(e)
             break
         except UpstreamHTTPError as e:
+            server_error = 500 <= e.status_code < 600 and e.stage in ("fetch", "submit")
             if state.prevents_retry(e):
                 logger.warning(
                     f"端点 {endpoint.type} 提交结果不确定: HTTP {e.status_code}，不再切换其他端点"
@@ -301,6 +345,8 @@ async def run_drawing(
 
         finally:
             try:
+                if attempt_status != "cancelled" and server_error_backoff_seconds > 0:
+                    _backoff.record(endpoint, request.has_image, server_error)
                 await current_trace().end_attempt(attempt_status, "" if attempt_status == "success" else last_error)
             finally:
                 reset_request_secrets(log_token)

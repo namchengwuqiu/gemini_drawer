@@ -1,10 +1,10 @@
 # Gemini 绘图插件
 
-> **Version:** 1.25.0
+> **Version:** 1.26.0
 
 基于 Google Gemini 及多种兼容后端的 MaiBot 图片与视频生成插件，支持指令绘图、自然语言交互、人设自拍、聊天状态照、图生/文生视频以及 WebUI 可视化管理。
 
-- **适用版本**：MaiBot `1.4.4–1.4.11`（需包含“配置先迁移、后重建”修复）、SDK `2.23.0` 及以上、Python `3.11+`
+- **适用版本**：MaiBot `1.4.4–1.5.1`（需包含“配置先迁移、后重建”修复）、SDK `2.23.0` 及以上、Python `3.11+`
 - **更新日志**：查看 [CHANGELOG.md](https://github.com/namchengwuqiu/gemini_drawer/blob/main/CHANGELOG.md)
 
 ## 目录
@@ -342,6 +342,7 @@ python3 scripts/import_gallery.py /path/to/prompt-gallery/site /path/to/data/plu
 ### 失败转移与 Key 错误管理
 
 - **多端点失败转移**：所有绘图与视频入口（指令、自然语言、自拍、聊天状态照）都会按顺序依次尝试所有已启用且用途匹配的「渠道 + Key」端点。
+  - **图片端点连续报错**　如果同一端点的生成或提交请求连续 3 次返回 HTTP 5xx，接下来 30 分钟优先使用其他端点。其余端点均失败时仍会尝试它。成功后或等待期满，恢复原顺序。等待期满后再次返回 5xx 会重新后移。文生图和带参考图的请求分开统计，切换 Key 或模型也会独立计数。重载插件后清空临时记录。管理页的单渠道测试仍直接访问选定端点。
   - **图片**：在尚未取得图片前，遇到 HTTP 错误（含 408/429/500/502/503/504）、空响应、解析失败、断流或单端点等待超时，都会自动切换下一个可用端点；一旦取得图片即不再重新生成。
   - **视频**：在尚未收到创建成功响应或任务 ID 前，遇到上述网络/HTTP/读写超时错误会切换下一个端点；任务已创建后只围绕原任务轮询恢复，不换渠道重建。
   - > **注意**：切换端点无法证明原服务未受理请求，因此少数情况下上游仍可能重复生成或计费。
@@ -441,6 +442,7 @@ python3 scripts/import_gallery.py /path/to/prompt-gallery/site /path/to/data/plu
 | `show_restricted` | `bool` | `false` | 是否允许调用大香蕉词库和提示词画廊中标为限制级的词条 |
 | `banana_sync_on_load` | `bool` | `false` | 插件加载时是否自动同步大香蕉词库（关闭后仅在 `/渠道同步大香蕉` 或 WebUI 点击更新时同步） |
 | `media_cooldown_seconds` | `int` | `90` | 同会话两次自然语言媒体生成成功后的防连发冷却秒数（`0` 关闭，仅作用于 Tool，不影响指令） |
+| `server_error_backoff_seconds` | `int` | `1800` | 绘图端点连续 3 次返回 HTTP 5xx 后临时后移的秒数（0～86400）。填 `0` 始终按所设顺序请求 |
 | `allow_private_media_hosts` | `bool` | `false` | 是否全局允许下载内网/回环地址媒体及通过代理下载任意主机（建议优先用下方的允许列表） |
 | `media_host_allowlist` | `string[]` | `["q1.qlogo.cn"]` | 显式放行下载的域名或 IP 列表（不含协议、端口和路径；默认含 QQ 头像域名以兼容 fake-IP） |
 

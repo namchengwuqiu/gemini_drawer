@@ -77,6 +77,73 @@ def second_endpoint(key="k2"):
     return endpoint(type_="custom_o", url=OPENAI_URL, key=key, model="m")
 
 
+async def test_backoff_defers_only_repeated_server_errors_and_restores_on_success(mock_http, fake_keys, monkeypatch):
+    monkeypatch.setattr(pipeline, "RETRY_DELAY", 0)
+    endpoints = [endpoint(), second_endpoint()]
+    request = DrawRequest(prompt="示例")
+    hosts = []
+    failures = {"gemini.example"}
+
+    def handler(req):
+        host = req.url.host
+        hosts.append(host)
+        if host in failures:
+            return httpx.Response(500)
+        data = gemini_image_response() if host == "gemini.example" else openai_image_response()
+        return httpx.Response(200, json=data)
+
+    mock_http["handler"] = handler
+
+    async def draw(order, **kwargs):
+        hosts.clear()
+        assert await pipeline.run_drawing(request, endpoints, None, _logger(), **kwargs) == ([IMG_B64], "")
+        assert hosts == order
+
+    for _ in range(3):
+        await draw(["gemini.example", "openai.example"])
+    assert all(entry["success"] for entry in fake_keys.calls)
+    await draw(["openai.example"])
+    await draw(["gemini.example", "openai.example"], server_error_backoff_seconds=0)
+    failures.clear()
+    failures.add("openai.example")
+    await draw(["openai.example", "gemini.example"])
+    await draw(["gemini.example"])
+    assert endpoints[0]["type"] == "custom_g"
+
+
+def test_backoff_preserves_priority_groups_and_isolates_credentials_and_modes(monkeypatch):
+    from types import SimpleNamespace
+    from gemini_drawer.providers import Endpoint
+
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(pipeline, "time", clock)
+    a, b, c, d = [Endpoint.from_dict(endpoint(key=key)) for key in ("a", "b", "c", "d")]
+    original = [a, b, c, d]
+    state = pipeline._backoff
+    for _ in range(3):
+        for ep in (a, c):
+            state.record(ep, False, True)
+    assert state.order(original, False, 30, _logger()) == [b, d, a, c]
+    assert state.order(original, True, 30, _logger()) == original
+    assert state.order([a], False, 30, _logger()) == [a]
+    assert state.order([c, a], False, 30, _logger()) == [c, a]
+    assert state.order([Endpoint.from_dict(endpoint(model="new", key="a")), b], False, 30, _logger())[0].model == "new"
+    clock.monotonic = lambda: 130.0
+    assert state.order(original, False, 30, _logger()) == original
+
+
+@pytest.mark.parametrize("status", [400, 429])
+async def test_client_errors_interrupt_the_server_error_streak(status, mock_http, fake_keys, monkeypatch):
+    monkeypatch.setattr(pipeline, "RETRY_DELAY", 0)
+    codes = iter([500, 502, status, 503])
+    mock_http["handler"] = lambda r: httpx.Response(next(codes))
+    for _ in range(4):
+        await pipeline.run_drawing(DrawRequest(prompt="p"), [endpoint()], None, _logger())
+    mock_http["handler"] = lambda r: httpx.Response(200, json=gemini_image_response())
+    await pipeline.run_drawing(DrawRequest(prompt="p"), [endpoint(), second_endpoint()], None, _logger())
+    assert [r.url.host for r in mock_http["requests"]] == ["gemini.example"] * 5
+
+
 @pytest.mark.asyncio
 async def test_first_endpoint_success_records_key(mock_http, fake_keys):
     mock_http["handler"] = lambda r: httpx.Response(200, json=gemini_image_response())

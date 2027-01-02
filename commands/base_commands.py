@@ -447,6 +447,7 @@ class BaseDrawCommand(_ChatContextMixin, CtxSendMixin, BaseCommand, ABC):
             debug_mode=self.get_config("behavior.debug_mode", False),
             budget=budget,
             attempts=attempts,
+            server_error_backoff_seconds=self.get_config("behavior.server_error_backoff_seconds", 1800),
         )
 
         elapsed = (datetime.now() - start_time).total_seconds()

@@ -67,8 +67,8 @@ class PluginSectionConfig(PluginConfigBase):
 
     name: str = Field(default="gemini_drawer", description="插件名称",
                       json_schema_extra=ui("插件名称", disabled=True))
-    version: str = Field(default="1.25.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
-    config_version: str = Field(default="1.25.0", description="配置版本",
+    version: str = Field(default="1.26.0", description="插件版本", json_schema_extra=ui("插件版本", disabled=True))
+    config_version: str = Field(default="1.26.0", description="配置版本",
                                 json_schema_extra=ui("配置版本", disabled=True))
     enabled: bool = Field(default=True, description="是否启用插件", json_schema_extra=ui("启用插件"))
 
@@ -272,6 +272,11 @@ class BehaviorConfig(PluginConfigBase):
     __ui_icon__ = "user"
     __ui_order__ = 5
 
+    server_error_backoff_seconds: int = Field(
+        default=1800, ge=0, le=86400,
+        description="图片端点连续三次返回 HTTP 5xx 后，在此期间优先尝试其他端点。设为 0 关闭。",
+        json_schema_extra=ui("绘图端点故障后移时长（秒）", "后移的端点仍可用于兜底，成功后恢复原顺序。"),
+    )
     debug_mode: bool = Field(
         default=False,
         description="调试模式：开启后当图片/视频提取失败时，会在终端输出原始API响应内容，帮助排查问题",

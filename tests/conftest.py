@@ -18,11 +18,13 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def isolated_manager_storage(tmp_path):
+def isolated_manager_storage(tmp_path, monkeypatch):
     """模拟宿主注入数据目录，测试不能依赖或读写真实部署的公共数据。"""
+    from gemini_drawer.core import pipeline
     from gemini_drawer.core.managers import data_manager, key_manager
     from gemini_drawer.core.storage import initialize_storage
 
+    monkeypatch.setattr(pipeline, "_backoff", pipeline._EndpointBackoff())
     initialize_storage(
         tmp_path / "_host" / "data" / "plugins" / "drawer",
         tmp_path / "_host" / "plugins" / "drawer", key_manager, data_manager,

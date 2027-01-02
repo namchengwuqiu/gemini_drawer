@@ -169,6 +169,7 @@ class _DrawActionMixin:
             logger=logger,
             debug_mode=self.get_config("behavior.debug_mode", False),
             budget=budget,
+            server_error_backoff_seconds=self.get_config("behavior.server_error_backoff_seconds", 1800),
         )
 
     async def _send_images(self, img_data: List[str],
